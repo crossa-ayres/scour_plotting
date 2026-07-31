@@ -4,6 +4,15 @@ matplotlib.use('agg')
 import matplotlib.pyplot as plt
 import matplotlib.ticker as plticker
 from matplotlib.patches import Polygon
+from copy import deepcopy
+from matplotlib.collections import PatchCollection, PolyCollection
+from shapely.geometry import Point
+from shapely.geometry import Polygon as shPoly
+from matplotlib.path import Path
+from matplotlib.patches import PathPatch
+from matplotlib.transforms import Bbox
+from shapelysmooth import taubin_smooth
+from scipy.spatial import Voronoi
 import numpy as np
 import streamlit as st
 pd.options.mode.copy_on_write = True
@@ -89,6 +98,7 @@ def generate_pier_scour_df(bridge_data):
                                 'Bottom of Footing Elev',
                                 'Low Chord Elev',
                                 'High Chord Elev',
+                                "Abutment Scour Datum"
                                 ]]
     
     pier_data_df['Bent ID'] = pier_data_df['Bent ID'].drop_duplicates()
@@ -127,8 +137,176 @@ def generate_pier_scour_df(bridge_data):
             piles,
             all_pile_elements]
 
+def load_image(path):
+    try:
+        img = plt.imread(path)
+        if img is None:
+            raise ValueError("Image file could not be read.")
+        return img
+    except Exception as e:
+        raise RuntimeError(f"Failed to load image: {e}")
+
+# Polygon fill using image texture
+def fill_polygon_with_image(ax, vertices, image):
+    """
+    ax: matplotlib Axes
+    vertices: list of (x, y) polygon vertices
+    image: numpy array loaded via plt.imread
+    """
+
+    # Validate vertices
+    if not isinstance(vertices, (list, tuple)) or len(vertices) < 3:
+        raise ValueError("Polygon must have at least 3 vertices.")
+    for v in vertices:
+        if not (isinstance(v, (list, tuple)) and len(v) == 2):
+            raise ValueError("Each vertex must be a 2‑element list/tuple.")
+
+    # Create polygon path
+    verts = vertices + [vertices[0]]
+    codes = [Path.MOVETO] + [Path.LINETO] * (len(vertices) - 1) + [Path.CLOSEPOLY]
+    path = Path(verts, codes)
+
+    # Add patch (invisible—only used for clipping)
+    patch = PathPatch(path, facecolor='none')
+    ax.add_patch(patch)
+
+    # Fit image to polygon bounding box
+    xs, ys = zip(*vertices)
+    bbox = Bbox.from_extents(min(xs), min(ys), max(xs), max(ys))
+
+    # Show image and clip to polygon
+    ax.imshow(
+        image,
+        extent=[bbox.x0, bbox.x1, bbox.y0, bbox.y1],
+        clip_path=patch,
+        clip_on=True
+    )
 
 
+def generate_noise_texture(size=512, roughness=4):
+    """
+    Generates rock-like noise by combining multiple layers of blurred noise.
+    size: output image size (size x size)
+    roughness: number of noise layers (more = more detail)
+    """
+    base = np.zeros((size, size))
+    for i in range(1, roughness + 1):
+        # Generate noise
+        noise = np.random.rand(size, size)
+        # Blur by downsampling then upsampling
+        factor = 2 ** i
+        small = noise[::factor, ::factor]
+        # Resize back by simple repeat (cheap blur)
+        blurred = np.repeat(np.repeat(small, factor, axis=0), factor, axis=1)
+        blurred = blurred[:size, :size]
+        base += blurred
+
+    # Normalize texture
+    base = (base - base.min()) / (base.max() - base.min())
+    return base
+
+def point_in_poly(x, y, poly: Polygon):
+    """
+    Uses Matplotlib's built-in contains_point.
+    """
+    return poly.get_path().contains_point((x, y))
+def random_rock_polygon(boundary_poly: Polygon, center, radius=0.3, irregularity=0.6, num_vertices=6):
+    """
+    Generate a random polygon around a center point.
+    Ensures vertices stay inside the boundary polygon.
+    """
+    angles = np.linspace(0, 2*np.pi, num_vertices, endpoint=False)
+    angles += np.random.rand(num_vertices) * irregularity
+
+    verts = []
+    for a in angles:
+        r = radius * (0.6 + 0.8 * np.random.rand())
+        x = center[0] + r * np.cos(a)
+        y = center[1] + r * np.sin(a)
+
+        # Pull vertex inward if it falls outside the boundary polygon
+        if not point_in_poly(x, y, boundary_poly):
+            x = (x + center[0]) / 2
+            y = (y + center[1]) / 2
+
+        verts.append([x, y])
+
+    return np.array(verts)
+def voronoi_fill_polygon(centers,minx, miny, maxx, maxy,left_geometry, num_points=100, point_radius=0.05):
+    # Generate random points
+    np.random.seed(40)
+    padding = 5
+    points = centers
+
+    # Create Voronoi diagram
+    vor = Voronoi(points, qhull_options='Qbb Qc Qx')
+    #create a list of patches for the voronoi cells
+   
+    patches = []
+
+    for region in vor.regions:
+        if not -1 in region and len(region) > 0:
+            polygon = [vor.vertices[i] for i in region]
+            if not left_geometry.contains(shPoly(polygon)):
+                continue
+            else:
+                poly = shPoly(polygon)
+                patches.append(poly)
+    
+    #pc = PatchCollection(
+    #    patches,
+    #    facecolor='none',
+    #    edgecolor='black',
+    #    linewidth=0.5
+    #)
+    
+    return patches
+def random_rock(center_x, center_y,  size):
+    angles = np.linspace(0, 2*np.pi, np.random.randint(5, 9), endpoint=False)
+    radii = size * (0.7 + 0.3*np.random.rand(len(angles)))
+    xs = center_x + radii * np.cos(angles)
+    ys = center_y + radii * np.sin(angles)
+    #loop through existing centers and check if the new rock overlaps with any of them
+    
+ 
+    return shPoly(list(zip(xs, ys)))
+
+
+
+def draw_riprap(points, density=18, shape_jitter=0,separation = 0.5, smoothness=-0.5):
+    geometry = shPoly(points)
+    minx, miny, maxx, maxy = geometry.bounds
+    centers = []
+        # number of rocks
+    cx = np.linspace(minx, maxx,density)
+    cy = np.linspace(miny, maxy, density)
+    X,Y = np.meshgrid(cx,cy)
+    grid_points = np.vstack([X.ravel(), Y.ravel()]).T
+    for x,y in grid_points:
+        #buffer the geometry to avoid rocks being placed on the edge
+        geom_buffer = geometry.buffer(5)
+        if geom_buffer.intersects(Point(x, y)):
+            #add small jitter to points to avoid uniform grid
+            x += np.random.uniform(-shape_jitter, shape_jitter)
+            y += np.random.uniform(-shape_jitter, shape_jitter)
+            centers.append((x, y))
+
+    rocks = voronoi_fill_polygon(centers,minx, miny, maxx, maxy,geometry, point_radius=0.05)
+    #determing rocks object type
+    rocks_smooth = []
+    for rock in rocks:
+        rocks_smooth.append(taubin_smooth(rock,factor=separation ,mu = smoothness, steps=6))
+
+    rock_patches = [
+        Polygon(list(poly.exterior.coords), closed=True)
+        for poly in rocks_smooth
+    ]
+    pc = PatchCollection(rock_patches,
+                    facecolor='lightgrey',
+                    linewidth=0.5,
+                    edgecolor='black',
+                )
+    return pc
 def create_Mainfigure(main_dict, 
                       event,
                       all_pile_elements,
@@ -141,20 +319,44 @@ def create_Mainfigure(main_dict,
                       bridge_high_chord,
                       contraction_data,
                       fig_width,
-                      fig_height):
+                      fig_height,
+                      left_polygon_points, 
+                      right_polygon_points, 
+                      include_abutment_riprap,
+                      density,
+                      shape_jitter,
+                      separation,
+                      smoothness):
     fig, ax = plt.subplots()
     i=0
     ground_line_interpolated = main_dict["gl"]["ground_line"]
-    ax.plot(ground_line_interpolated[0][0], ground_line_interpolated[0][1], color='brown', label = "Ground Line")
+    
+
+    #plot sloping abutments if they exist
+    if left_polygon_points:
+        left_polygon = Polygon(left_polygon_points, closed=False, edgecolor='black',linewidth = 0.0, facecolor='none')
+        right_polygon = Polygon(right_polygon_points, closed=False, edgecolor='black',linewidth = 0.0, facecolor='none')
+
+        # Clip the image to the polygon so the texture only fills the shape
+        ax.add_patch(left_polygon)
+        ax.add_patch(right_polygon)
+    if include_abutment_riprap:
+        left_riprap = draw_riprap(left_polygon_points, density, shape_jitter,separation,smoothness )
+        right_riprap = draw_riprap(right_polygon_points, density, shape_jitter,separation,smoothness )
+        ax.add_collection(left_riprap)
+        ax.add_collection(right_riprap) 
+        
+         
+
     #points at the Bent CL Sta for element labels using the bridge high coord elevation as the y
     for pile_id in all_pile_elements["Bent ID"].tolist():
        
         pier_data = pier_data_dict[pile_id]
         
-        ax.text(pier_data['Bent CL Sta'], pier_data['High Chord Elev']+1, f'{pile_id}', ha='center', va='bottom', fontsize=10)
+        ax.text(pier_data['Bent CL Sta'], pier_data['High Chord Elev']+0.25, f'{pile_id}', ha='center', va='bottom', fontsize=10)
     
     cse_data = []
-    
+    i=0
     for pier_id in all_pile_elements["Bent ID"].tolist():
         pier_plotting_data_left, pier_plotting_data_right,cse = calculate_pier_data(pier_data_dict, pier_id,cse_data)
         
@@ -163,12 +365,22 @@ def create_Mainfigure(main_dict,
         scour_data_array=main_dict[event]["scour_data"][pier_id]
         
         if pier_id:
-            try:
-                line, = ax.plot(*zip(*scour_data_array), color='black', linewidth=1.25, label=f'Local Scour (LS) At Pier - {pier_id}')
-                line.set_dashes([2, 2, 10, 2])
-                line.set_dash_capstyle('round')
-            except:
-                pass
+            if i == 0:
+                try:
+                    line, = ax.plot(*zip(*scour_data_array), color='black', linewidth=1.25, label=f'Local Scour (LS)')
+                    line.set_dashes([2, 2, 10, 2])
+                    line.set_dash_capstyle('round')
+                except:
+                    pass
+                i=i+1
+            else:
+                try:
+                    line, = ax.plot(*zip(*scour_data_array), color='black', linewidth=1.25)
+                    line.set_dashes([2, 2, 10, 2])
+                    line.set_dash_capstyle('round')
+                except:
+                    pass
+                i=i+1
 
     #plot cse data as points
   
@@ -211,7 +423,7 @@ def create_Mainfigure(main_dict,
     plt.hlines(y=wse_elev.values[0]-.95,xmin = ground_line['Offset Station'][station_marker]-0.5, xmax = ground_line['Offset Station'][station_marker]+0.5, color='black',linewidth=1)
     
     try:
-        ax.scatter([float(x[0]) for x in cse_data],[float(x[1]) for x in cse_data], color='black', marker='o', label=f'CSE')
+        ax.scatter([float(x[0]) for x in cse_data],[float(x[1]) for x in cse_data], color='black', marker='.', label=f'CSE')
     except:
         pass
    
@@ -224,6 +436,7 @@ def create_Mainfigure(main_dict,
     # Create the polygon
     polygon = Polygon(polygon_points, closed=True, edgecolor='black', facecolor='grey', hatch='///', alpha=0.8)
     ax.add_patch(polygon)
+    ax.plot(ground_line_interpolated[0][0], ground_line_interpolated[0][1], color='brown', label = "Ground Line")
 
     plt.axvline(x=0, color='grey',linewidth=.5)
     y_axis_range = ax.get_ylim()
@@ -393,6 +606,79 @@ def adjust_scourCone(contraction_station,total_scour_plot,scour_data_copy,left_t
         scour_array_plot[1][left_index[0]+left_tieIn_shift:right_index[0]+right_tieIn_shift] = np.nan
         
     return scour_array_plot
+def draw_abutments(toe_elevation_left,toe_elevation_right, toe_sta_left, toe_sta_right,rr_depth,deck_elev, deck_length_left, deck_length_right, deck_sta_left, deck_sta_right,toe_key_length ):
+    abutment_data_dict = {}
+    abutment_data_dict = {"left":{"deck_second":(deck_sta_left,deck_elev),
+                 "deck_first":(deck_sta_left+deck_length_left,deck_elev),
+                 "connection_upper":[(toe_sta_left, toe_elevation_left),(deck_sta_left+deck_length_left, deck_elev)],
+                 "toe_first":(toe_sta_left, toe_elevation_left),
+                 "toe_second":(toe_sta_left+toe_key_length ,toe_elevation_left),
+                 "toe_third":(toe_sta_left+toe_key_length ,toe_elevation_left-rr_depth), 
+                 "toe_forth":(toe_sta_left-toe_key_length , toe_elevation_left-rr_depth),
+                 "connection_lower":[(toe_sta_left-deck_length_left+rr_depth, toe_elevation_left-rr_depth),(deck_sta_left+rr_depth, deck_elev-rr_depth)],
+                 "deck_last":(deck_sta_left+deck_length_left-toe_key_length, deck_elev-rr_depth),
+                 "deck_third":(deck_sta_left, deck_elev-rr_depth),
+
+                 },
+                 "right":{"deck_second":(deck_sta_right,deck_elev),
+                    "deck_first":(deck_sta_right-deck_length_right,deck_elev),
+                    "connection_upper":[(toe_sta_right, toe_elevation_right),(deck_sta_right-deck_length_right, deck_elev)],
+                    "toe_first":(toe_sta_right, toe_elevation_right),
+                    "toe_second":(toe_sta_right-toe_key_length , toe_elevation_right),
+                    "toe_third":(toe_sta_right-toe_key_length ,toe_elevation_right-rr_depth),
+                    "toe_forth":(toe_sta_right+toe_key_length , toe_elevation_right-rr_depth),
+                    "connection_lower":[(toe_sta_right+deck_length_right-rr_depth,toe_elevation_right-rr_depth),(deck_sta_right-deck_length_right+rr_depth, deck_elev-rr_depth)],
+                    "deck_last":(deck_sta_right-deck_length_right+toe_key_length, deck_elev-rr_depth),
+                    "deck_third":(deck_sta_right, deck_elev-rr_depth),
+                    }
+                 }
+    left_abutment = abutment_data_dict['left']
+    right_abutment = abutment_data_dict['right']
+    #generate polygon from points in abutment data dict and add to plot
+    right_polygon_points = [right_abutment['toe_first'], right_abutment['toe_second'], right_abutment['toe_third'], right_abutment['toe_forth'],right_abutment["deck_last"], right_abutment['deck_third'], right_abutment['deck_second'], right_abutment['deck_first']]
+    left_polygon_points = [left_abutment['toe_first'], left_abutment['toe_second'], left_abutment['toe_third'], left_abutment['toe_forth'],left_abutment["deck_last"], left_abutment['deck_third'], left_abutment['deck_second'], left_abutment['deck_first']]
+    
+    return left_polygon_points,  right_polygon_points, abutment_data_dict
+def generate_irregular_shape( left_p_x,left_p_y,rr_size,num_points=4):
+    """
+    Generate an irregular 2D closed shape by sampling points at random distances
+    from the origin with random angles.
+    """
+    rand_x = []
+    rand_y = []
+    if num_points < 3:
+        raise ValueError("An irregular shape must have at least 3 points.")
+
+    # Random angles (sorted so the polygon does not self-intersect)
+    
+    for x , y in zip(left_p_x,left_p_y):
+        
+        rand_x.append([np.random.uniform(x-rr_size/2, x+rr_size/2,num_points),np.random.uniform(y-rr_size/2, y+rr_size/2, num_points)])
+        rand_y.append(np.random.uniform(y-rr_size/2, y+rr_size/2, num_points))
+        
+    angles_x = rand_x
+   
+   
+    angles_y = rand_y
+   
+    
+    
+
+    # Random radius for each angle
+    
+
+    return rand_x  # shape (num_points, 2)
+
+def get_top_y(x, slope, intercept):
+    return slope * x + intercept
+def calculate_slope_intercept(x_min, x_max, y_min, y_max):
+    slope = (y_max - y_min) / (x_max - x_min)
+    intercept = y_min - slope * x_min
+    return slope, intercept
+
+def get_bottom_y(x, slope, intercept, rr_depth):
+    return get_top_y(x, slope, intercept) - rr_depth
+
 
 
 def draw_totalScour(contraction_station,total_scour_arr,left_idx,left_abut_shift,pier_data_dict,all_pile_elements,ground_line,right_idx,right_abut_shift,contract_elev,left_abut_match,right_abut_match,recur,lateral_stability):

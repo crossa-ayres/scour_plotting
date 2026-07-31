@@ -10,7 +10,7 @@ import streamlit as st
 
 from utils.plotting_utils.plotting_utils import generate_figure
 
-from utils.plotting_utils.data_processing_utils import create_Mainfigure, generate_pier_scour_df
+from utils.plotting_utils.data_processing_utils import create_Mainfigure, generate_pier_scour_df, draw_abutments, draw_riprap
 
 st.set_page_config(layout='wide')
 
@@ -175,6 +175,41 @@ if bridge_data is not None:
     with st.expander("View Or Edit WSE Data"):
         st.subheader("WSE Data:")
         wse_data= st.data_editor(pd.DataFrame(structure_data[5][:2]).T).T.dropna().reset_index(drop=True)
+    
+    #check box to enter sloping abutment data
+    st.divider()
+    draw_sloping_abutment = st.checkbox("Draw Sloping Abutments?")
+    if draw_sloping_abutment:
+        with st.expander("View Or Edit Sloping Abutment Data"):
+            rr_depth = st.number_input("Sloping Abutment Feature Depth (ft)", min_value=0.0, max_value=100.0, value=3.0, step=0.25)
+            toe_key_length = st.number_input("Sloping Abutment Toe Key Length (ft)", min_value=0.0, max_value=100.0, value=3.0, step=0.25)
+
+            left_deck_initial = bridge_low_chord.at[0,"Bent CL Sta"]+2
+        
+            right_deck_initial = bridge_low_chord['Bent CL Sta'].tail(1).values[0]-2
+ 
+            deck_starting_elevation = bridge_low_chord.at[0,"Low Chord Elev"]-3
+          
+            toe_elevation_initial = bridge_low_chord.at[0,"Low Chord Elev"]-15
+           
+            toe_elevation_left = st.number_input("Toe Elevation Left (ft)", min_value=0.0, max_value=10000.0, value=toe_elevation_initial, step=0.25)
+            toe_elevation_right = st.number_input("Toe Elevation Right (ft)", min_value=0.0, max_value=10000.0, value=toe_elevation_initial, step=0.25)
+            toe_sta_left = st.number_input("Toe Station Left (ft)", min_value=-10000.0, max_value=10000.0, value=left_deck_initial+10, step=0.25)
+            toe_sta_right = st.number_input("Toe Station Right (ft)", min_value=-10000.0, max_value=10000.0, value=right_deck_initial-10, step=0.25)
+            deck_elev = st.number_input("Abutment Deck Elevation (ft)", min_value=0.0, max_value=10000.0, value=deck_starting_elevation, step=0.25)
+            deck_length_left = st.number_input("Left Abutment Deck Length (ft)", min_value=0.0, max_value=10000.0, value=3.0, step=0.25)
+            deck_length_right = st.number_input("Right Abutment Deck Length (ft)", min_value=0.0, max_value=10000.0, value=3.0, step=0.25)
+            deck_sta_left = st.number_input("Left Abutment Deck Left Station (ft)", min_value=-10000.0, max_value=10000.0, value=left_deck_initial, step=0.25)
+            deck_sta_right = st.number_input("Abutment Deck Right Station (ft)", min_value=-10000.0, max_value=10000.0, value=right_deck_initial, step=0.25)
+            left_polygon_points,  right_polygon_points, abutment_data_dict = draw_abutments(toe_elevation_left,toe_elevation_right, toe_sta_left, toe_sta_right,  rr_depth, deck_elev, deck_length_left, deck_length_right, deck_sta_left, deck_sta_right,toe_key_length )
+    include_abutment_riprap = st.checkbox("Include Abutment Riprap?")
+    if include_abutment_riprap:
+        with st.expander("View Or Edit Abutment Rip Rap Data"):
+            density = st.number_input("Riprap Density", min_value=0, max_value=50, value=18, step=1)
+            shape_jitter = st.number_input("Add irregularity to generated riprap placement:", min_value=-1.00, max_value=1.00, value=0.01, step=0.01)
+            separation = st.number_input("Increase or decrease separation of riprap:", min_value=-1.0, max_value=1.0, value=0.36, step=0.01)
+            smoothness = st.number_input("Smoothness of riprap shape:", min_value=-1.0, max_value=1.0, value=-0.5, step=0.01)
+            
 
        
        
@@ -230,7 +265,15 @@ if bridge_data is not None:
                                    bridge_high_chord,
                                    contraction_data,
                                    fig_width,
-                                   fig_height)
+                                   fig_height,
+                                   left_polygon_points if draw_sloping_abutment else None, 
+                                   right_polygon_points if draw_sloping_abutment else None, 
+                                   include_abutment_riprap,
+                                   density if include_abutment_riprap else None,
+                                   shape_jitter if include_abutment_riprap else None,
+                                   separation  if include_abutment_riprap else None,
+                                   smoothness if include_abutment_riprap else None,
+                                   )
         st.pyplot(figure)
         
         
