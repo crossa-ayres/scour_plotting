@@ -8,15 +8,25 @@ import matplotlib.ticker as plticker
 from matplotlib.patches import Polygon
 from copy import deepcopy
 from matplotlib.collections import PatchCollection, PolyCollection
-from shapely.geometry import Point
-from shapely.geometry import Polygon as shPoly
+# shapely / shapelysmooth are only needed by the legacy Voronoi rock drawing
+# (draw_riprap_voronoi), which the app no longer calls. Import them if they
+# are installed so the module still loads where they are not (e.g. a
+# Streamlit Community Cloud deployment without them in requirements.txt).
+try:
+    from shapely.geometry import Point
+    from shapely.geometry import Polygon as shPoly
+except ImportError:          # pragma: no cover - optional dependency
+    Point = shPoly = None
 from matplotlib.path import Path
 from matplotlib.patches import PathPatch
 from matplotlib.transforms import Bbox
 from matplotlib.image import AxesImage
 from pathlib import Path as FilePath
 from PIL import Image as PILImage
-from shapelysmooth import taubin_smooth
+try:
+    from shapelysmooth import taubin_smooth
+except ImportError:          # pragma: no cover - optional dependency
+    taubin_smooth = None
 from scipy.spatial import Voronoi
 import numpy as np
 import streamlit as st
@@ -446,6 +456,8 @@ def draw_riprap(ax, points, image=None, tile_size=1.0, rock_size=None,
 
 
 def draw_riprap_voronoi(points, density=18, shape_jitter=0,separation = 0.5, smoothness=-0.5):
+    if shPoly is None or taubin_smooth is None:
+        raise ImportError("draw_riprap_voronoi needs the 'shapely' and 'shapelysmooth' packages.")
     """Previous procedural (Voronoi) riprap generator, kept for reference."""
     geometry = shPoly(points)
     minx, miny, maxx, maxy = geometry.bounds
