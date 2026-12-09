@@ -5,8 +5,46 @@ from scipy.interpolate import make_splrep
 pd.options.mode.copy_on_write = True
 
 
+def smooth_ground_line(stations, elevations, smoothing=0.5, points_per_ft=4, max_points=20000):
+    """
+    Smooth ground line for plotting.
 
-
+    1. The surveyed elevations are lightly smoothed with a cubic smoothing
+       spline fit at their TRUE stations (smoothing = the app's Line
+       Smoothing Coefficient: 0 keeps every survey elevation, larger values
+       allow more departure, as a sum of squared residuals in ft^2).
+    2. A shape-preserving (PCHIP) curve is drawn through those smoothed
+       points on a dense station grid (points_per_ft per foot). PCHIP has a
+       continuous slope - no corners at the survey points - and never
+       overshoots, so channel banks and top of bank do not get artificial
+       bumps or dips.
+    Returns (stations, elevations) as numpy arrays.
+    """
+    from scipy.interpolate import PchipInterpolator
+    df = pd.DataFrame({'sta': pd.to_numeric(pd.Series(stations), errors='coerce').to_numpy(),
+                       'elev': pd.to_numeric(pd.Series(elevations), errors='coerce').to_numpy()}).dropna()
+    # strictly increasing stations: sort and average duplicate stations
+    df = df.groupby('sta', as_index=False)['elev'].mean().sort_values('sta')
+    x = df['sta'].to_numpy(float)
+    y = df['elev'].to_numpy(float)
+    if len(x) < 3:
+        return x, y
+    s_val = max(float(smoothing or 0.0), 0.0)
+    y_s = y
+    if s_val > 0 and len(x) >= 4:
+        try:
+            y_s = make_splrep(x, y, k=3, s=s_val)(x)
+        except Exception:
+            y_s = y
+    span = x[-1] - x[0]
+    n = int(min(max_points, max(len(x) * 10, span * points_per_ft))) + 1
+    xs = np.linspace(x[0], x[-1], n)
+    xs = np.unique(np.concatenate([xs, x]))          # keep the survey stations
+    try:
+        ys = PchipInterpolator(x, y_s)(xs)
+    except Exception:
+        return x, y
+    return xs, ys
 
 
 def generate_figure(pier_data_dict, 
@@ -74,7 +112,14 @@ def generate_figure(pier_data_dict,
 
     if not main_dict["gl"]["ground_line"]:
         if smooth_gl == 'Yes':
-            main_dict["gl"]["ground_line"].append(([contraction_station, interpolated_elev]))
+            # plotted ground line: smoothing spline fit to the surveyed stations
+            # and drawn on a dense station grid so it is smooth between and
+            # through the survey points (scour calculations above still use
+            # interpolated_elev at the original resolution)
+            smooth_sta, smooth_elev = smooth_ground_line(ground_line['Offset Station'],
+                                                         ground_line['Elev'],
+                                                         line_smoothing_coeff)
+            main_dict["gl"]["ground_line"].append(([smooth_sta, smooth_elev]))
         else:
             main_dict["gl"]["ground_line"].append(([ground_line['Offset Station'], ground_line['Elev']]))
 
