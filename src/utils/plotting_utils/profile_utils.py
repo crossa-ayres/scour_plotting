@@ -62,10 +62,12 @@ def riprap_profile_geometry(length, top_us, top_ds, depth,
     thickness `depth` whose top runs from `top_us` (upstream face) to
     `top_ds` (downstream face). Beyond each face it continues for the given
     horizontal length:
-        sloped (H:V > 0): the top slopes down at H:V to a key-in toe and the
-                          bottom runs from the bottom of the layer at the
-                          face to the same toe (a wedge, as for a keyed-in
-                          cutoff)
+        sloped (H:V > 0): the top slopes down at H:V to the end of the
+                          segment, where a key-in toe with a flat bottom one
+                          riprap depth wide and a vertical outer face one
+                          riprap depth tall is formed; the bottom runs from
+                          the bottom of the layer at the face to the inner
+                          corner of the key
         flat (slope 0):   a level extension of the same thickness
     Returns a dict with the polygon, the top line, the toes and the three
     segments (for the L1 / L2 / L3 braces).
@@ -89,17 +91,26 @@ def riprap_profile_geometry(length, top_us, top_ds, depth,
             segs.append(dict(key=key, x0=min(face_x, x_end), x1=max(face_x, x_end),
                              length=seg_len, slope_text="FLAT"))
             return t_end, b_end
-        toe = (x_end, face_top - seg_len * v / h)
-        toes[key] = toe
+        # Top of riprap slopes at H:V to the end of the segment; the key-in
+        # below it has a flat bottom one riprap depth wide and a vertical
+        # outer face one riprap depth tall (no knife-edge point).
+        t_end = face_top - seg_len * v / h
+        w = min(d, seg_len)
+        kb = t_end - d
+        x_k = x_end - direction * w
+        toes[key] = (x_end - direction * w / 2.0, kb)
         segs.append(dict(key=key, x0=min(face_x, x_end), x1=max(face_x, x_end),
                          length=seg_len, slope_text=_slope_text(h, v)))
-        return toe, None
+        return (x_end, t_end), [(x_end, kb), (x_k, kb)]
+
+    def as_list(b):
+        return b if isinstance(b, list) else [b]
 
     us_t, us_b = side("us", 0.0, tA, us_length, us_slope, -1)
     if us_t is not None:
         top.insert(0, us_t)
         if us_b is not None:
-            bot.insert(0, us_b)
+            bot[0:0] = as_list(us_b)
     mid_slope = (tA - tB) / L if L > 0 else 0.0
     segs.append(dict(key="mid", x0=0.0, x1=L, length=L,
                      slope_text=f"{mid_slope:.3f} FT/FT"))
@@ -107,7 +118,7 @@ def riprap_profile_geometry(length, top_us, top_ds, depth,
     if ds_t is not None:
         top.append(ds_t)
         if ds_b is not None:
-            bot.append(ds_b)
+            bot.extend(as_list(ds_b)[::-1])
     poly = top + bot[::-1]
     order = {"us": 0, "mid": 1, "ds": 2}
     segs.sort(key=lambda s: order[s["key"]])
