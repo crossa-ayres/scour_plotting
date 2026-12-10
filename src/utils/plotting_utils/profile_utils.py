@@ -62,12 +62,11 @@ def riprap_profile_geometry(length, top_us, top_ds, depth,
     thickness `depth` whose top runs from `top_us` (upstream face) to
     `top_ds` (downstream face). Beyond each face it continues for the given
     horizontal length:
-        sloped (H:V > 0): the top slopes down at H:V to the end of the
-                          segment, where a key-in toe with a flat bottom one
-                          riprap depth wide and a vertical outer face one
-                          riprap depth tall is formed; the bottom runs from
-                          the bottom of the layer at the face to the inner
-                          corner of the key
+        sloped (H:V > 0): the top slopes down at H:V to the key-in toe at
+                          the end of the segment; the bottom runs parallel
+                          to the top (one depth below) until it reaches the
+                          key-in elevation, then flat at that elevation out
+                          to the toe
         flat (slope 0):   a level extension of the same thickness
     Returns a dict with the polygon, the top line, the toes and the three
     segments (for the L1 / L2 / L3 braces).
@@ -91,17 +90,23 @@ def riprap_profile_geometry(length, top_us, top_ds, depth,
             segs.append(dict(key=key, x0=min(face_x, x_end), x1=max(face_x, x_end),
                              length=seg_len, slope_text="FLAT"))
             return t_end, b_end
-        # Top of riprap slopes at H:V to the end of the segment; the key-in
-        # below it has a flat bottom one riprap depth wide and a vertical
-        # outer face one riprap depth tall (no knife-edge point).
-        t_end = face_top - seg_len * v / h
-        w = min(d, seg_len)
-        kb = t_end - d
-        x_k = x_end - direction * w
-        toes[key] = (x_end - direction * w / 2.0, kb)
+        # Top of riprap slopes at H:V down to the key-in toe at the end of the
+        # segment. The bottom of riprap runs parallel to the top (one riprap
+        # depth below it) until it reaches the key-in elevation, then runs
+        # flat at that elevation out to the toe, so the key has a flat bottom
+        # and the sloped layer keeps the full riprap depth.
+        drop = seg_len * v / h
+        t_end = face_top - drop
         segs.append(dict(key=key, x0=min(face_x, x_end), x1=max(face_x, x_end),
                          length=seg_len, slope_text=_slope_text(h, v)))
-        return (x_end, t_end), [(x_end, kb), (x_k, kb)]
+        if drop > d:
+            x_k = face_x + direction * (seg_len - d * h / v)
+            toes[key] = ((x_k + x_end) / 2.0, t_end)
+            return (x_end, t_end), [(x_k, t_end)]
+        # Slope drops less than the riprap depth: keep a level bottom from
+        # the face with a short vertical end face.
+        toes[key] = (x_end - direction * min(d, seg_len) / 2.0, face_top - d)
+        return (x_end, t_end), [(x_end, face_top - d)]
 
     def as_list(b):
         return b if isinstance(b, list) else [b]
