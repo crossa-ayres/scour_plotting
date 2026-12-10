@@ -12,6 +12,7 @@ import streamlit as st
 from utils.plotting_utils.plotting_utils import generate_figure
 
 from utils.plotting_utils.data_processing_utils import create_Mainfigure, generate_pier_scour_df, draw_abutments, draw_riprap, abutment_face_stations, find_abutment_ids, parse_slope
+from utils.plotting_utils.profile_utils import create_profile_figure
 
 st.set_page_config(layout='wide')
 
@@ -362,6 +363,7 @@ if bridge_data is not None:
 
     st.header("Scour Figures by Recurrence Interval")
     st.write("The figures below show the scour data for each recurrence interval. You can download each figure by clicking the download button below each plot.")
+    profile_events = []          # (event, main_dict, wse_station, wse_elev) for the profile
     for year in events[0]:
         if i == 0:
             recur = 0
@@ -440,7 +442,213 @@ if bridge_data is not None:
         buf.seek(0)
         figure = buf.getvalue()
         st.download_button(label=f"Download {events[0][i]} Figure", data=figure, file_name=f"scour_plot_{events[0][i]}.png")
+        profile_events.append((event, main_dict, wse_station, wse_elev))
         i+=1
+
+    # ---------------------------------------------------------------------
+    # Longitudinal profile (along the flow, through the structure)
+    # ---------------------------------------------------------------------
+    st.divider()
+    st.header("Longitudinal Profile")
+    draw_profile = st.checkbox(
+        "Generate Longitudinal Profile?",
+        help="Draws a profile along the flow (upstream to downstream) through the structure: the deck, the existing "
+             "footing seen beyond, optional new spread footings, the riprap with key-in toes, the ground line, scour "
+             "elevations, match lines at the structure faces, length/slope braces and elevation call-outs. "
+             "Station 0+00 is the upstream face of the structure.")
+    if draw_profile:
+        def _num(series):
+            return pd.to_numeric(series, errors='coerce').to_numpy(dtype=float)
+
+        def _interp_at(x, xs, ys):
+            xs, ys = np.asarray(xs, dtype=float), np.asarray(ys, dtype=float)
+            ok = np.isfinite(xs) & np.isfinite(ys)
+            if ok.sum() < 2:
+                return np.nan
+            o = np.argsort(xs[ok])
+            return float(np.interp(x, xs[ok][o], ys[ok][o]))
+
+        gl_sta_p, gl_el_p = _num(ground_line['Offset Station']), _num(ground_line['Elev'])
+        okg = np.isfinite(gl_sta_p) & np.isfinite(gl_el_p)
+        gl_sta_p, gl_el_p = gl_sta_p[okg], gl_el_p[okg]
+        bent_ids_p = all_pile_elements["Bent ID"].dropna().tolist()
+        try:
+            face_a, face_b = abutment_face_stations(pier_data_dict, bent_ids_p)
+        except Exception:
+            face_a, face_b = float(np.nanmin(gl_sta_p)), float(np.nanmax(gl_sta_p))
+        in_open = (gl_sta_p >= min(face_a, face_b)) & (gl_sta_p <= max(face_a, face_b))
+        if in_open.any():
+            thalweg_sta = float(gl_sta_p[in_open][np.argmin(gl_el_p[in_open])])
+        else:
+            thalweg_sta = float(gl_sta_p[np.argmin(gl_el_p)]) if len(gl_sta_p) else 0.0
+
+        with st.expander("Profile Location and Structure", expanded=True):
+            c1, c2 = st.columns(2)
+            prof_sta = c1.number_input("Cross-Section Station of the Profile (ft)", value=float(round(thalweg_sta, 2)), step=1.0,
+                                       help="Where the profile cuts the cross section. Defaults to the lowest ground point between "
+                                            "the abutments. Used for the default ground, deck, riprap and scour elevations.", key="pf_sta")
+            prof_len = c2.number_input("Structure Length Along the Flow (ft)", min_value=1.0, max_value=2000.0, value=40.0, step=0.25,
+                                       help="Upstream face (Match Line A, station 0+00) to downstream face (Match Line B), "
+                                            "e.g. the out-to-out deck width.", key="pf_len")
+            g0 = _interp_at(prof_sta, gl_sta_p, gl_el_p)
+            g0 = 0.0 if not np.isfinite(g0) else g0
+            low0 = _interp_at(prof_sta, bridge_low_chord['Bent CL Sta'], bridge_low_chord['Low Chord Elev'])
+            high0 = _interp_at(prof_sta, bridge_high_chord['Bent CL Sta'], bridge_high_chord['High Chord Elev'])
+            low0 = g0 + 8.0 if not np.isfinite(low0) else low0
+            high0 = low0 + 3.0 if not np.isfinite(high0) else high0
+            pf_deck_on = st.checkbox("Draw deck", value=True, key="pf_deck_on")
+            c1, c2 = st.columns(2)
+            pf_deck_top = c1.number_input("Deck Top Elevation (ft)", value=float(round(high0, 2)), step=0.25,
+                                          help="Defaults to the high chord at the profile station.", key="pf_dt")
+            pf_deck_bot = c2.number_input("Deck Bottom Elevation (ft)", value=float(round(low0, 2)), step=0.25,
+                                          help="Defaults to the low chord at the profile station.", key="pf_db")
+            pf_deck_us = c1.number_input("Deck Extension Upstream of Face (ft)", min_value=0.0, max_value=500.0, value=0.0, step=0.5, key="pf_dus")
+            pf_deck_ds = c2.number_input("Deck Extension Downstream of Face (ft)", min_value=0.0, max_value=500.0, value=0.0, step=0.5, key="pf_dds")
+
+        with st.expander("Profile Riprap"):
+            pf_rr_on = st.checkbox("Draw riprap", value=True, key="pf_rr_on")
+            c1, c2 = st.columns(2)
+            pf_rr_top_us = c1.number_input("Top of Riprap at Upstream Face (ft)", value=float(round(g0, 2)), step=0.25,
+                                           help="Defaults to the ground at the profile station.", key="pf_rtu")
+            pf_rr_top_ds = c2.number_input("Top of Riprap at Downstream Face (ft)", value=float(round(g0, 2)), step=0.25, key="pf_rtd")
+            pf_rr_depth = c1.number_input("Riprap Depth / Thickness (ft)", min_value=0.25, max_value=50.0, value=2.0, step=0.25, key="pf_rd")
+            pf_rr_label = c2.text_input("Riprap Description", value="Riprap", help="e.g. Class III Riprap", key="pf_rl")
+            pf_us_len = c1.number_input("Upstream Length Beyond Face, L1 (ft)", min_value=0.0, max_value=1000.0, value=8.0, step=0.5,
+                                        help="0 = riprap stops at the upstream face.", key="pf_ul")
+            pf_ds_len = c2.number_input("Downstream Length Beyond Face (ft)", min_value=0.0, max_value=1000.0, value=8.0, step=0.5,
+                                        help="0 = riprap stops at the downstream face.", key="pf_dl")
+            pf_us_slope = c1.text_input("Upstream Slope (H:V)", value="2:1",
+                                        help="The riprap top slopes down at this H:V to a key-in toe; the bottom runs from the "
+                                             "face to the same toe. Enter 0 for a flat extension of the same thickness.", key="pf_us")
+            pf_ds_slope = c2.text_input("Downstream Slope (H:V)", value="2:1", key="pf_ds")
+            pf_texture = c1.checkbox("Fill with riprap texture", value=True, key="pf_tex")
+            pf_rock_scale = c2.number_input("Riprap rock size scale", min_value=0.1, max_value=5.0, value=1.0, step=0.1, key="pf_rs")
+            for nm, sl in (("Upstream", pf_us_slope), ("Downstream", pf_ds_slope)):
+                try:
+                    parse_slope(sl)
+                except ValueError as err:
+                    st.error(f"{nm} slope: {err}")
+                    pf_rr_on = False
+
+        with st.expander("Profile Footings"):
+            try:
+                ab_id = find_abutment_ids(pier_data_dict, bent_ids_p)[0]
+                ab = pier_data_dict[ab_id]
+                fe0 = float(ab['Bottom of Footing Elev'])
+                ce0 = fe0 + float(ab['Footing Height']) + float(ab['Footing Cap Height'])
+            except Exception:
+                fe0, ce0 = g0 - 3.0, g0
+            pf_ft_on = st.checkbox("Draw existing spread footing (seen beyond)", value=True,
+                                   help="The abutment footing beyond the profile, drawn lighter, between the structure faces.", key="pf_ft_on")
+            c1, c2 = st.columns(2)
+            pf_ft_label = c1.text_input("Existing Footing Label", value="Existing Spread Footing", key="pf_ftl")
+            pf_ft_fe = c1.number_input("Existing Footing Bottom, FE (ft)", value=float(round(fe0, 2)), step=0.25,
+                                       help="Defaults to the abutment bottom of footing.", key="pf_ftfe")
+            pf_ft_ce = c2.number_input("Existing Footing Top, CE (ft)", value=float(round(ce0, 2)), step=0.25,
+                                       help="Defaults to the abutment top of footing.", key="pf_ftce")
+            pf_end = {}
+            for key, nm in (("us", "Upstream"), ("ds", "Downstream")):
+                st.markdown(f"**New Spread Footing - {nm}**")
+                on = st.checkbox(f"Draw {nm.lower()} new spread footing", value=False, key=f"pf_ef_on_{key}")
+                if not on:
+                    continue
+                c1, c2 = st.columns(2)
+                ce_def = float(round((pf_rr_top_us if key == "us" else pf_rr_top_ds) - pf_rr_depth, 2))
+                e_len = c1.number_input(f"{nm} Footing Length Beyond Face (ft)", min_value=0.0, max_value=1000.0, value=10.0, step=0.5, key=f"pf_ef_l_{key}")
+                e_lbl = c2.text_input(f"{nm} Footing Label", value="New Spread Footing", key=f"pf_ef_t_{key}")
+                e_fe = c1.number_input(f"{nm} Footing Bottom, FE (ft)", value=float(round(ce_def - 3.0, 2)), step=0.25, key=f"pf_ef_fe_{key}")
+                e_ce = c2.number_input(f"{nm} Footing Top, CE (ft)", value=ce_def, step=0.25, key=f"pf_ef_ce_{key}")
+                pf_end[key] = dict(length=e_len, bottom=e_fe, top=e_ce, label=e_lbl)
+
+        with st.expander("Profile Ground Line"):
+            st.caption("Existing ground along the profile. Profile station 0 is the upstream face; add rows for breaks in grade.")
+            gl_default = pd.DataFrame({"Profile Station (ft)": [-40.0, float(prof_len) + 40.0],
+                                       "Elevation (ft)": [round(g0, 2), round(g0, 2)]})
+            pf_ground = st.data_editor(gl_default, num_rows="dynamic", key="pf_ground")
+
+        with st.expander("Profile Scour Elevations and Water Surface"):
+            st.caption("Elevations drawn across the whole profile for each event. Defaults are the cross-section values at the "
+                       "profile station. Clear a cell to leave that line off.")
+            ltd_on = False
+            try:
+                ltd_on = float(contraction_data['LTD Depth'].values[0]) != 0
+            except Exception:
+                ltd_on = False
+            rows = []
+            for ev, md, w_sta, w_el in profile_events:
+                def _at(key):
+                    try:
+                        arr = md[ev][key][0]
+                        return round(_interp_at(prof_sta, arr[0], arr[1]), 2)
+                    except Exception:
+                        return np.nan
+                rows.append({"Event": str(ev),
+                             "Contraction Scour Elev": _at("contraction_scour"),
+                             "Total Scour Elev": _at("total_scour"),
+                             "LTD Elev": _at("ltd") if ltd_on else np.nan,
+                             "WSE": round(_interp_at(prof_sta, w_sta, w_el), 2) if len(w_sta) else np.nan})
+            pf_scour = st.data_editor(pd.DataFrame(rows), disabled=["Event"], key="pf_scour")
+            pf_show_wse = st.checkbox("Show water surface", value=False, key="pf_wse")
+
+        with st.expander("Profile Labels and Scale"):
+            c1, c2 = st.columns(2)
+            pf_title = c1.text_input("Profile Title", value="Longitudinal Profile Along Centerline", key="pf_title")
+            pf_title_event = c2.checkbox("Add event name to title", value=True, key="pf_title_ev")
+            pf_ml_a = c1.text_input("Upstream Match Line Label", value="Match Line A", help="Leave blank to hide.", key="pf_mla")
+            pf_ml_b = c2.text_input("Downstream Match Line Label", value="Match Line B", help="Leave blank to hide.", key="pf_mlb")
+            pf_braces = c1.checkbox("Show length / slope braces (L1, L2, L3)", value=True, key="pf_br")
+            pf_callouts = c2.checkbox("Show elevation call-outs", value=True, key="pf_co")
+            pf_flow = c1.checkbox("Show flow arrow", value=True, key="pf_flow")
+            pf_h_scale = c1.selectbox("Profile Horizontal Scale (1 in = ft)",
+                                      ["Auto", 1, 2, 3, 4, 5, 6, 10, 20, 30, 40, 50, 60, 100, 200, 300, 400, 500, 600, 1000],
+                                      index=0, key="pf_hs")
+            pf_v_scale = c2.selectbox("Profile Vertical Scale (1 in = ft)",
+                                      ["Auto", 0.5, 1, 2, 3, 4, 5, 6, 10, 20, 30, 40, 50, 60, 100],
+                                      index=0, key="pf_vs")
+
+        g_tab = pf_ground.apply(pd.to_numeric, errors='coerce').dropna()
+        ground_pts = list(zip(g_tab.iloc[:, 0], g_tab.iloc[:, 1])) if len(g_tab.columns) >= 2 else []
+
+        def _cell(row, col):
+            v = pd.to_numeric(pd.Series([row.get(col)]), errors='coerce').iloc[0]
+            return float(v) if np.isfinite(v) else None
+
+        for k, (ev, md, w_sta, w_el) in enumerate(profile_events):
+            row = pf_scour.iloc[k].to_dict() if k < len(pf_scour) else {}
+            try:
+                prof_fig = create_profile_figure(
+                    prof_len,
+                    riprap=dict(top_us=pf_rr_top_us, top_ds=pf_rr_top_ds, depth=pf_rr_depth,
+                                us_length=pf_us_len, us_slope=pf_us_slope,
+                                ds_length=pf_ds_len, ds_slope=pf_ds_slope, label=pf_rr_label) if pf_rr_on else None,
+                    deck=dict(top=pf_deck_top, bottom=pf_deck_bot, us_ext=pf_deck_us, ds_ext=pf_deck_ds) if pf_deck_on else None,
+                    footing=dict(bottom=pf_ft_fe, top=pf_ft_ce, label=pf_ft_label) if pf_ft_on else None,
+                    end_footings=pf_end,
+                    ground=ground_pts,
+                    scour=dict(contraction=_cell(row, "Contraction Scour Elev"),
+                               total=_cell(row, "Total Scour Elev"),
+                               ltd=_cell(row, "LTD Elev")),
+                    wse=_cell(row, "WSE") if pf_show_wse else None,
+                    title=f"{pf_title} - {ev}" if pf_title_event else pf_title,
+                    match_labels=(pf_ml_a, pf_ml_b),
+                    show_braces=pf_braces,
+                    show_callouts=pf_callouts,
+                    include_riprap_texture=pf_texture,
+                    riprap_rock_scale=pf_rock_scale,
+                    fig_width=fig_width, fig_height=fig_height,
+                    h_scale=pf_h_scale, v_scale=pf_v_scale,
+                    flow_arrow=pf_flow,
+                    font_scale=font_scale / 100.0,
+                )
+            except Exception as err:
+                st.error(f"Could not draw the longitudinal profile for {ev}: {err}")
+                continue
+            st.pyplot(prof_fig)
+            buf = io.BytesIO()
+            prof_fig.savefig(buf, format="png")
+            buf.seek(0)
+            st.download_button(label=f"Download {ev} Longitudinal Profile", data=buf.getvalue(),
+                               file_name=f"longitudinal_profile_{ev}.png", key=f"pf_dl_{k}")
      
     st.divider()
     
