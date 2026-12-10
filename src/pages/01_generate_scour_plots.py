@@ -9,10 +9,30 @@ import struct
 warnings.simplefilter(action='ignore', category=FutureWarning)
 import streamlit as st
 
+import importlib
+import inspect
+import utils.plotting_utils.data_processing_utils as _dpu_mod
+import utils.plotting_utils.plotting_utils as _plot_mod
+import utils.plotting_utils.profile_utils as _profile_mod
+
+# Streamlit (especially Streamlit Community Cloud after a git push) can keep an
+# older copy of these helper modules in memory while the page itself is new,
+# which shows up as "unexpected keyword argument" errors. Reload them on every
+# run (dependency order) so the page and the helpers always match.
+_dpu_mod = importlib.reload(_dpu_mod)
+_plot_mod = importlib.reload(_plot_mod)
+_profile_mod = importlib.reload(_profile_mod)
+
 from utils.plotting_utils.plotting_utils import generate_figure
 
 from utils.plotting_utils.data_processing_utils import create_Mainfigure, generate_pier_scour_df, draw_abutments, draw_riprap, abutment_face_stations, find_abutment_ids, parse_slope
 from utils.plotting_utils.profile_utils import create_profile_figure
+
+# Inputs this page passes to the profile drawing code. If the deployed
+# profile_utils.py does not accept them, the repository holds an older copy.
+_PROFILE_INPUTS_NEEDED = ("match_stations", "centerline_riprap", "side_slope", "centerline_note")
+_profile_params = inspect.signature(_profile_mod._create_profile_impl).parameters
+PROFILE_MISSING_INPUTS = [k for k in _PROFILE_INPUTS_NEEDED if k not in _profile_params]
 
 st.set_page_config(layout='wide')
 
@@ -450,6 +470,13 @@ if bridge_data is not None:
     # ---------------------------------------------------------------------
     st.divider()
     st.header("Longitudinal Profile")
+    if PROFILE_MISSING_INPUTS:
+        st.error(
+            "The deployed src/utils/plotting_utils/profile_utils.py is older than this page "
+            f"(it does not accept: {', '.join(PROFILE_MISSING_INPUTS)}). Commit and push the "
+            "latest profile_utils.py together with pages/01_generate_scour_plots.py, then use "
+            "Manage app > Reboot app on Streamlit Cloud."
+        )
     draw_profile = st.checkbox(
         "Generate Longitudinal Profile?",
         help="Draws a profile along the flow (upstream to downstream) through the structure: the deck, the existing "
@@ -619,6 +646,59 @@ if bridge_data is not None:
             pf_scour = st.data_editor(pd.DataFrame(rows), disabled=["Event"], key="pf_scour")
             pf_show_wse = st.checkbox("Show water surface", value=False, key="pf_wse")
 
+        with st.expander("Profile Along Abutment Walls (Riprap Sloping Up to the Walls)"):
+            st.caption("For riprap placed on a side slope up against the abutment walls (so placement does not "
+                       "undermine the footings) that slopes down at a set H:V to meet the centerline riprap. "
+                       "Draws a separate figure: the 3D riprap projected onto the profile plane, with the side "
+                       "slope from the wall in front and the centerline riprap behind it shown faded and dashed. "
+                       "The centerline riprap, filter, deck, footings, scour and labels come from the inputs above.")
+            pf_wall_on = st.checkbox("Generate profile along abutment walls (separate figure)", value=False,
+                                     key="pf_wall_on", disabled=not pf_rr_on)
+            if pf_wall_on:
+                c1, c2 = st.columns(2)
+                _xs_slope = slope_hv if draw_sloping_abutment else "2:1"
+                pf_wall_side = c1.text_input("Side Slope From Wall to Centerline Riprap (H:V)", value=_xs_slope,
+                                             help="Transverse slope of the riprap from the top at the wall down to the "
+                                                  "centerline riprap (as on the cross section).", key="pf_w_side")
+                pf_wall_title = c2.text_input("Wall Profile Title", value="Profile Along Abutment Walls", key="pf_w_title")
+                pf_wall_top_us = c1.number_input("Top of Riprap at Wall, Upstream Face (ft)",
+                                                 value=float(round(pf_rr_top_us + 3.0, 2)), step=0.25, key="pf_w_tu")
+                pf_wall_top_ds = c2.number_input("Top of Riprap at Wall, Downstream Face (ft)",
+                                                 value=float(round(pf_rr_top_ds + 3.0, 2)), step=0.25, key="pf_w_td")
+                pf_wall_us_slope = c1.text_input("Wall Upstream End Slope (H:V)", value=pf_us_slope,
+                                                 help="Slope of the wall riprap down to its upstream key-in. 0 = flat.",
+                                                 key="pf_w_us")
+                pf_wall_ds_slope = c2.text_input("Wall Downstream End Slope (H:V)", value=pf_ds_slope, key="pf_w_ds")
+                pf_wall_us_key = c1.number_input("Wall Upstream Key-In Bottom Elevation (ft)", value=float(pf_us_key),
+                                                 step=0.25, key="pf_w_uk")
+                pf_wall_ds_key = c2.number_input("Wall Downstream Key-In Bottom Elevation (ft)", value=float(pf_ds_key),
+                                                 step=0.25, key="pf_w_dk")
+                pf_wall_note = st.text_input("Centerline Riprap Note", key="pf_w_note",
+                                             value="Centerline riprap shown dashed - see centerline profile",
+                                             help="Call-out pointing at the dashed centerline riprap. Leave blank to hide.")
+                pf_wall_own_ground = st.checkbox("Use a separate ground line along the walls", value=False, key="pf_w_g_on")
+                pf_wall_ground = st.data_editor(pf_ground, num_rows="dynamic", key="pf_w_ground") \
+                    if pf_wall_own_ground else pf_ground
+                for nm, sl in (("Side", pf_wall_side), ("Wall upstream", pf_wall_us_slope),
+                               ("Wall downstream", pf_wall_ds_slope)):
+                    try:
+                        parse_slope(sl)
+                    except ValueError as err:
+                        st.error(f"{nm} slope: {err}")
+                        pf_wall_on = False
+                for nm, wt, ct in (("upstream", pf_wall_top_us, pf_rr_top_us), ("downstream", pf_wall_top_ds, pf_rr_top_ds)):
+                    if wt < ct:
+                        st.error(f"Top of riprap at the wall ({wt:.2f}) must not be below the centerline riprap "
+                                 f"({ct:.2f}) at the {nm} face.")
+                        pf_wall_on = False
+                if pf_wall_on:
+                    try:
+                        _h, _v = parse_slope(pf_wall_side)
+                        st.caption(f"Side slope horizontal width: upstream {(pf_wall_top_us - pf_rr_top_us) * _h / _v:.2f} ft, "
+                                   f"downstream {(pf_wall_top_ds - pf_rr_top_ds) * _h / _v:.2f} ft")
+                    except ValueError:
+                        pass
+
         with st.expander("Profile Labels and Scale"):
             c1, c2 = st.columns(2)
             pf_title = c1.text_input("Profile Title", value="Longitudinal Profile Along Centerline", key="pf_title")
@@ -656,18 +736,28 @@ if bridge_data is not None:
             v = pd.to_numeric(pd.Series([row.get(col)]), errors='coerce').iloc[0]
             return float(v) if np.isfinite(v) else None
 
+        pf_cl_riprap = dict(top_us=pf_rr_top_us, top_ds=pf_rr_top_ds, depth=pf_rr_depth,
+                            us_slope=pf_us_slope, us_key_el=None if pf_us_none else pf_us_key,
+                            us_length=0.0 if pf_us_none else pf_us_len,
+                            ds_slope=pf_ds_slope, ds_key_el=None if pf_ds_none else pf_ds_key,
+                            ds_length=0.0 if pf_ds_none else pf_ds_len,
+                            filter_thickness=pf_filter_t, filter_label=pf_filter_lbl,
+                            label=pf_rr_label) if pf_rr_on else None
+        pf_wall_figs = bool(pf_rr_on and pf_wall_on)
+        if pf_wall_figs:
+            pf_wall_riprap = dict(pf_cl_riprap, top_us=pf_wall_top_us, top_ds=pf_wall_top_ds,
+                                  us_slope=pf_wall_us_slope, ds_slope=pf_wall_ds_slope,
+                                  us_key_el=None if pf_us_none else pf_wall_us_key,
+                                  ds_key_el=None if pf_ds_none else pf_wall_ds_key)
+            wg_tab = pf_wall_ground.apply(pd.to_numeric, errors='coerce').dropna()
+            wall_ground_pts = list(zip(wg_tab.iloc[:, 0], wg_tab.iloc[:, 1])) if len(wg_tab.columns) >= 2 else []
+
         for k, (ev, md, w_sta, w_el) in enumerate(profile_events):
             row = pf_scour.iloc[k].to_dict() if k < len(pf_scour) else {}
             try:
                 prof_fig = create_profile_figure(
                     prof_len,
-                    riprap=dict(top_us=pf_rr_top_us, top_ds=pf_rr_top_ds, depth=pf_rr_depth,
-                                us_slope=pf_us_slope, us_key_el=None if pf_us_none else pf_us_key,
-                                us_length=0.0 if pf_us_none else pf_us_len,
-                                ds_slope=pf_ds_slope, ds_key_el=None if pf_ds_none else pf_ds_key,
-                                ds_length=0.0 if pf_ds_none else pf_ds_len,
-                                filter_thickness=pf_filter_t, filter_label=pf_filter_lbl,
-                                label=pf_rr_label) if pf_rr_on else None,
+                    riprap=pf_cl_riprap,
                     deck=dict(top=pf_deck_top, bottom=pf_deck_bot, us_ext=pf_deck_us, ds_ext=pf_deck_ds) if pf_deck_on else None,
                     footing=dict(bottom=pf_ft_fe, top=pf_ft_ce, label=pf_ft_label) if pf_ft_on else None,
                     end_footings=pf_end,
@@ -697,6 +787,44 @@ if bridge_data is not None:
             buf.seek(0)
             st.download_button(label=f"Download {ev} Longitudinal Profile", data=buf.getvalue(),
                                file_name=f"longitudinal_profile_{ev}.png", key=f"pf_dl_{k}")
+            if not pf_wall_figs:
+                continue
+            try:
+                wall_fig = create_profile_figure(
+                    prof_len,
+                    riprap=pf_wall_riprap,
+                    centerline_riprap=pf_cl_riprap,
+                    side_slope=pf_wall_side,
+                    centerline_note=pf_wall_note,
+                    deck=dict(top=pf_deck_top, bottom=pf_deck_bot, us_ext=pf_deck_us, ds_ext=pf_deck_ds) if pf_deck_on else None,
+                    footing=dict(bottom=pf_ft_fe, top=pf_ft_ce, label=pf_ft_label) if pf_ft_on else None,
+                    end_footings=pf_end,
+                    ground=wall_ground_pts,
+                    scour=dict(contraction=_cell(row, "Contraction Scour Elev"),
+                               total=_cell(row, "Total Scour Elev"),
+                               ltd=_cell(row, "LTD Elev")),
+                    wse=_cell(row, "WSE") if pf_show_wse else None,
+                    title=f"{pf_wall_title} - {ev}" if pf_title_event else pf_wall_title,
+                    match_labels=(pf_ml_a if pf_ml_a_on else "", pf_ml_b if pf_ml_b_on else ""),
+                    match_stations=(0.0 + pf_ml_a_off, prof_len + pf_ml_b_off),
+                    show_braces=pf_braces,
+                    show_callouts=pf_callouts,
+                    include_riprap_texture=pf_texture,
+                    riprap_rock_scale=pf_rock_scale,
+                    fig_width=fig_width, fig_height=fig_height,
+                    h_scale=pf_h_scale, v_scale=pf_v_scale,
+                    flow_arrow=pf_flow,
+                    font_scale=font_scale / 100.0,
+                )
+            except Exception as err:
+                st.error(f"Could not draw the profile along the abutment walls for {ev}: {err}")
+                continue
+            st.pyplot(wall_fig)
+            buf = io.BytesIO()
+            wall_fig.savefig(buf, format="png")
+            buf.seek(0)
+            st.download_button(label=f"Download {ev} Profile Along Abutment Walls", data=buf.getvalue(),
+                               file_name=f"wall_profile_{ev}.png", key=f"pf_wdl_{k}")
      
     st.divider()
     

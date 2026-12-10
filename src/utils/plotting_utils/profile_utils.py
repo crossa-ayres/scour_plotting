@@ -15,6 +15,11 @@ The profile shows, with station 0+00 at the upstream face of the structure
       and the water surface (each optional)
     - match lines at the structure faces, length/slope braces over each
       riprap segment (L1, L2, L3) and elevation call-outs
+
+A second view, the profile along the abutment walls (centerline_riprap=),
+covers riprap placed on a side slope up against the walls: the 3D riprap is
+projected onto the profile plane, with the side slope from the wall in front
+and the centerline riprap behind it faded with dashed (hidden) outlines.
 """
 import numpy as np
 import matplotlib
@@ -36,7 +41,10 @@ from .data_processing_utils import (
 PROFILE_ZORDER = dict(footing_beyond=0.90, filter=0.95, end_footing=1.00, deck=1.10,
                       riprap_under=1.15, riprap=1.20, riprap_edge=1.25,
                       ground=2.30, scour=2.40, water=2.45, match=2.60,
-                      brace=3.00)
+                      brace=3.00, cl_hidden=1.22, cl_edge=1.26, wall_footing=1.30)
+
+
+CL_HIDDEN_COLOR = "#a52a2a"     # centerline riprap seen through the side slope
 
 
 # ---------------------------------------------------------------------------
@@ -150,12 +158,12 @@ def riprap_profile_geometry(length, top_us, top_ds, depth,
     ft = float(filter_thickness or 0.0)
     filt = None
     filt_bottom = {}
+    upper = list(bot)
+    if "us" in keyed:
+        upper.insert(0, keyed["us"])
+    if "ds" in keyed:
+        upper.append(keyed["ds"])
     if ft > 0:
-        upper = list(bot)
-        if "us" in keyed:
-            upper.insert(0, keyed["us"])
-        if "ds" in keyed:
-            upper.append(keyed["ds"])
         lower = [(x, y - ft) for x, y in upper]
         filt = upper + lower[::-1]
         filt_bottom = dict(us_face=tA - d - ft, ds_face=tB - d - ft)
@@ -165,7 +173,83 @@ def riprap_profile_geometry(length, top_us, top_ds, depth,
                 filt_bottom[k] = (toes[k][0], keyed[k][1] - ft)
     return dict(polygon=poly, top=top, bottom=bot, toes=toes, segments=segs,
                 top_us=tA, top_ds=tB, depth=d, length=L,
-                filter=filt, filter_thickness=ft, filter_bottom=filt_bottom)
+                filter=filt, filter_thickness=ft, filter_bottom=filt_bottom,
+                bottom_chain=upper)
+
+
+def _chain_eval(chain, xs):
+    """Evaluate a polyline (x increasing, vertical steps allowed) at xs;
+    NaN outside its station range."""
+    pts = np.asarray(chain, float)
+    out = np.interp(xs, pts[:, 0], pts[:, 1])
+    out[(xs < pts[0, 0] - 1e-9) | (xs > pts[-1, 0] + 1e-9)] = np.nan
+    return out
+
+
+def _side_slope_family(L, wall, cl, n=15):
+    """
+    Riprap profiles at stations across the side slope, between the wall
+    profile and the centerline profile (top elevations, end slopes, key-in
+    elevations and lengths interpolated linearly). Their envelope is the
+    outline of the 3D riprap seen in projection, so the key-ins and end
+    slopes transition smoothly from the wall to the centerline.
+    """
+    def lerp(a, b, t):
+        if a is None or b is None:
+            return a if b is None else b
+        return float(a) + (float(b) - float(a)) * t
+
+    out = []
+    for t in np.linspace(0.0, 1.0, n + 2)[1:-1]:
+        kw = {}
+        ok = True
+        for side in ("us", "ds"):
+            try:
+                hw, vw = parse_slope(wall.get(f"{side}_slope", "2:1"))
+                hc, vc = parse_slope(cl.get(f"{side}_slope", "2:1"))
+            except ValueError:
+                ok = False
+                break
+            if (hw == 0) != (hc == 0):
+                ok = False          # one flat, one sloped: no meaningful blend
+                break
+            m = lerp(hw / vw, hc / vc, t)
+            kw[f"{side}_slope"] = "0" if hw == 0 else f"{m:.6g}:1"
+            kw[f"{side}_key_el"] = lerp(wall.get(f"{side}_key_el"), cl.get(f"{side}_key_el"), t)
+            kw[f"{side}_length"] = lerp(wall.get(f"{side}_length", 0) or 0, cl.get(f"{side}_length", 0) or 0, t)
+        if not ok:
+            return []
+        try:
+            out.append(riprap_profile_geometry(
+                L, lerp(wall["top_us"], cl["top_us"], t), lerp(wall["top_ds"], cl["top_ds"], t),
+                lerp(wall["depth"], cl["depth"], t),
+                kw["us_length"], kw["us_slope"], kw["ds_length"], kw["ds_slope"],
+                kw["us_key_el"], kw["ds_key_el"], 0.0))
+        except ValueError:
+            continue
+    return out
+
+
+def riprap_envelope(geoms, n=1500):
+    """
+    Outline of several riprap profiles projected onto one profile plane
+    (the "X-ray" view along the walls): at every station the top is the
+    highest riprap top and the bottom the lowest riprap bottom of any of
+    the profiles that reach that station.
+    Returns (top_chain, bottom_chain, polygon).
+    """
+    xs = [p[0] for g in geoms for p in g["top"] + g["bottom_chain"]]
+    x0, x1 = min(xs), max(xs)
+    grid = np.unique(np.concatenate([np.asarray(xs, float), np.linspace(x0, x1, n)]))
+    tops = np.vstack([_chain_eval(g["top"], grid) for g in geoms])
+    bots = np.vstack([_chain_eval(g["bottom_chain"], grid) for g in geoms])
+    ok = np.isfinite(tops).any(axis=0)
+    grid = grid[ok]
+    top = np.nanmax(tops[:, ok], axis=0)
+    bot = np.nanmin(bots[:, ok], axis=0)
+    top_chain = list(zip(grid, top))
+    bot_chain = list(zip(grid, bot))
+    return top_chain, bot_chain, top_chain + bot_chain[::-1]
 
 
 def _line_max(points, x0, x1):
@@ -250,6 +334,61 @@ def _callout_ann(ax, xy, text):
     return ax.annotate(text.upper(), xy, xytext=(0, 0), ha="left", **style)
 
 
+def _wall_view_callouts(ax, L, rg, cg, riprap, cr, side_slope, note):
+    """Call-outs for the profile along the walls (projected view)."""
+    out = []
+    tA, tB, d = rg["top_us"], rg["top_ds"], rg["depth"]
+    cA, cB, dc = cg["top_us"], cg["top_ds"], cg["depth"]
+    lbl = riprap.get("label") or "Riprap"
+    try:
+        h, v = parse_slope(side_slope)
+    except (TypeError, ValueError):
+        h, v = 0.0, 1.0
+
+    def at(a, b, f):
+        return a + (b - a) * f
+
+    if abs(tA - tB) < 0.005:
+        out.append(_callout_ann(ax, (0.55 * L, tA), f"{lbl} Along Walls, Top of Riprap El. {_fmt_el(tA)}"))
+    else:
+        out.append(_callout_ann(ax, (0.55 * L, at(tA, tB, 0.55)),
+                                f"{lbl} Along Walls, Top of Riprap El. {_fmt_el(tA)} to {_fmt_el(tB)}"))
+    # side slope: between the wall top and the centerline riprap top
+    if h > 0:
+        wA, wB = (tA - cA) * h / v, (tB - cB) * h / v
+        width = f"{wA:.2f} ft" if abs(wA - wB) < 0.005 else f"{wA:.2f} to {wB:.2f} ft"
+        txt = f"Side Slope {h:g}H:{v:g}V From Wall to Centerline Riprap (Horiz. Width {width})"
+    else:
+        txt = "Riprap Level From Wall to Centerline Riprap"
+    out.append(_callout_ann(ax, (0.3 * L, (at(tA, tB, 0.3) + at(cA, cB, 0.3)) / 2.0), txt))
+    if abs(cA - cB) < 0.005:
+        out.append(_callout_ann(ax, (0.75 * L, cA), f"Tie-In to Centerline Riprap, Top El. {_fmt_el(cA)}"))
+        out.append(_callout_ann(ax, (0.85 * L, cA - dc), f"Bottom of Riprap El. {_fmt_el(cA - dc)}"))
+    else:
+        out.append(_callout_ann(ax, (0.75 * L, at(cA, cB, 0.75)),
+                                f"Tie-In to Centerline Riprap, Top El. {_fmt_el(cA)} to {_fmt_el(cB)}"))
+        out.append(_callout_ann(ax, (0.85 * L, at(cA, cB, 0.85) - dc),
+                                f"Bottom of Riprap El. {_fmt_el(cA - dc)} to {_fmt_el(cB - dc)}"))
+    for key in ("us", "ds"):
+        if key in rg["toes"]:
+            tx, ty = rg["toes"][key]
+            out.append(_callout_ann(ax, (tx, ty), f"Wall Riprap Key-In Toe El. {_fmt_el(ty)}"))
+        if key in cg["toes"]:
+            cx, cy = cg["toes"][key]
+            if key not in rg["toes"] or abs(cy - rg["toes"][key][1]) > 0.005:
+                out.append(_callout_ann(ax, (cx, cy), f"Centerline Riprap Key-In Toe El. {_fmt_el(cy)}"))
+    if rg["filter"]:
+        ft = rg["filter_thickness"]
+        flbl = cr.get("filter_label") or riprap.get("filter_label") or "Filter"
+        out.append(_callout_ann(ax, (0.45 * L, at(cA, cB, 0.45) - dc - 0.5 * ft), f"{flbl} ({ft:g} ft thick)"))
+        out.append(_callout_ann(ax, (0.65 * L, at(cA, cB, 0.65) - dc - ft),
+                                f"Bottom of Filter El. {_fmt_el(cA - dc - ft)}"
+                                + ("" if abs(cA - cB) < 0.005 else f" to {_fmt_el(cB - dc - ft)}")))
+    if note:
+        out.append(_callout_ann(ax, (0.92 * L, at(cA, cB, 0.92) - 0.5 * dc), note))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # figure
 # ---------------------------------------------------------------------------
@@ -291,7 +430,10 @@ def _create_profile_impl(length,
                          riprap_rock_scale=1.0,
                          fig_width=15, fig_height=5,
                          h_scale="Auto", v_scale="Auto",
-                         flow_arrow=True):
+                         flow_arrow=True,
+                         centerline_riprap=None,
+                         side_slope="2:1",
+                         centerline_note="Centerline riprap shown dashed - see centerline profile"):
     """
     length        structure length along the flow (ft): upstream face at
                   station 0 (Match Line A), downstream face at `length`
@@ -318,6 +460,21 @@ def _create_profile_impl(length,
                   (or None for the whole pair) hides that match line
     match_stations (upstream, downstream) match-line stations (ft); None
                   (or a None entry) puts it at that structure face
+
+    Profile along the abutment walls (riprap sloping up against the walls):
+    centerline_riprap  riprap dict of the centerline profile (same keys as
+                  `riprap`). When given, `riprap` is the riprap along the
+                  wall face and the figure is the 3D riprap projected onto
+                  the profile plane: the outline is the envelope of the wall
+                  and centerline riprap, the side slope from the wall down
+                  to the centerline riprap is drawn as the visible surface,
+                  and the centerline riprap behind it is faded with dashed
+                  (hidden) outlines. The existing footing at the wall is
+                  drawn see-through in front of the riprap.
+    side_slope    transverse H:V of the riprap from the wall down to the
+                  centerline riprap (used for the side-slope call-out)
+    centerline_note  call-out text pointing at the dashed centerline riprap
+                  ("" to leave it off)
     """
     L = float(length)
     ml_sta = [0.0, L]
@@ -341,11 +498,20 @@ def _create_profile_impl(length,
         fb, ft = float(footing["bottom"]), float(footing["top"])
         if ft > fb and fx1 > fx0:
             poly = [(fx0, fb), (fx0, ft), (fx1, ft), (fx1, fb)]
-            ax.add_patch(Polygon(poly, closed=True, zorder=PROFILE_ZORDER["footing_beyond"],
-                                 **WINGWALL_FILL))
-            ax.add_patch(Polygon(poly, closed=True, facecolor="none", edgecolor="black",
-                                 linewidth=LW_STRUCTURE * 0.75,
-                                 zorder=PROFILE_ZORDER["footing_beyond"] + 0.01))
+            if centerline_riprap:
+                # wall view: the abutment footing sits at the wall, in front
+                # of the projected riprap - drawn see-through
+                ax.add_patch(Polygon(poly, closed=True, facecolor="0.80", edgecolor="none",
+                                     alpha=0.55, zorder=PROFILE_ZORDER["wall_footing"]))
+                ax.add_patch(Polygon(poly, closed=True, facecolor="none", edgecolor="black",
+                                     linewidth=LW_STRUCTURE * 0.75,
+                                     zorder=PROFILE_ZORDER["wall_footing"] + 0.01))
+            else:
+                ax.add_patch(Polygon(poly, closed=True, zorder=PROFILE_ZORDER["footing_beyond"],
+                                     **WINGWALL_FILL))
+                ax.add_patch(Polygon(poly, closed=True, facecolor="none", edgecolor="black",
+                                     linewidth=LW_STRUCTURE * 0.75,
+                                     zorder=PROFILE_ZORDER["footing_beyond"] + 0.01))
             xs_all += [fx0, fx1]; ys_all += [fb, ft]
             if show_callouts:
                 lbl = footing.get("label") or "Existing Spread Footing"
@@ -379,12 +545,33 @@ def _create_profile_impl(length,
 
     # ---- riprap ---------------------------------------------------------------
     rg = None
+    cg = None
     if riprap:
         rg = riprap_profile_geometry(L, riprap["top_us"], riprap["top_ds"], riprap["depth"],
                                      riprap.get("us_length", 0), riprap.get("us_slope", "2:1"),
                                      riprap.get("ds_length", 0), riprap.get("ds_slope", "2:1"),
                                      riprap.get("us_key_el"), riprap.get("ds_key_el"),
                                      riprap.get("filter_thickness", 0.0))
+        if centerline_riprap:
+            cr = centerline_riprap
+            cg = riprap_profile_geometry(L, cr["top_us"], cr["top_ds"], cr["depth"],
+                                         cr.get("us_length", 0), cr.get("us_slope", "2:1"),
+                                         cr.get("ds_length", 0), cr.get("ds_slope", "2:1"),
+                                         cr.get("us_key_el"), cr.get("ds_key_el"), 0.0)
+            for face, w_top, c_top in (("upstream", rg["top_us"], cg["top_us"]),
+                                       ("downstream", rg["top_ds"], cg["top_ds"])):
+                if w_top < c_top - 1e-6:
+                    raise ValueError(f"Top of riprap at the wall ({w_top:.2f}) is below the centerline "
+                                     f"riprap ({c_top:.2f}) at the {face} face.")
+            env_top, env_bot, env_poly = riprap_envelope(
+                [rg, cg] + _side_slope_family(L, riprap, cr))
+            rg["wall_top"] = rg["top"]
+            rg["top"] = env_top
+            rg["polygon"] = env_poly
+            ft_w = float(cr.get("filter_thickness", riprap.get("filter_thickness", 0.0)) or 0.0)
+            rg["filter_thickness"] = ft_w
+            rg["filter"] = (env_bot + [(x, y - ft_w) for x, y in env_bot][::-1]) if ft_w > 0 else None
+            rg["env_bottom"] = env_bot
         if rg["filter"]:
             # cross-hatched like the cross-section filter, drawn over the
             # footing seen beyond and under the riprap and new end footings
@@ -407,6 +594,15 @@ def _create_profile_impl(length,
         ax.add_patch(Polygon(poly, closed=True, facecolor="none", edgecolor="black",
                              linewidth=1.0, zorder=PROFILE_ZORDER["riprap_edge"]))
         xs_all += [p[0] for p in poly]; ys_all += [p[1] for p in poly]
+        if cg is not None:
+            # centerline riprap behind the side slope: faded, dashed outline
+            ax.add_patch(Polygon(cg["polygon"], closed=True, facecolor="white", edgecolor="none",
+                                 alpha=0.5, zorder=PROFILE_ZORDER["cl_hidden"]))
+            cl_ln = Polygon(cg["polygon"], closed=True, facecolor="none", edgecolor=CL_HIDDEN_COLOR,
+                            linewidth=0.9, linestyle=(0, (6, 3)), zorder=PROFILE_ZORDER["cl_edge"])
+            ax.add_patch(cl_ln)
+            ax.plot([], [], color=CL_HIDDEN_COLOR, linewidth=0.9, linestyle=(0, (6, 3)),
+                    label="CENTERLINE RIPRAP (HIDDEN)")
 
     # ---- deck -----------------------------------------------------------------
     deck_bottom = None
@@ -543,7 +739,10 @@ def _create_profile_impl(length,
                                   edgecolor="none", alpha=0.85))
 
     # ---- elevation / material call-outs ---------------------------------------
-    if rg is not None and show_callouts:
+    if rg is not None and show_callouts and cg is not None:
+        callouts += _wall_view_callouts(ax, L, rg, cg, riprap, centerline_riprap,
+                                        side_slope, centerline_note)
+    elif rg is not None and show_callouts:
         tA, tB, d = rg["top_us"], rg["top_ds"], rg["depth"]
         lbl = riprap.get("label") or "Riprap"
         callouts.append(_callout_ann(ax, (0.3 * L, (tA + tB) / 2.0 - 0.5 * d - 0.2 * (tA - tB)),
