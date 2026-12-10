@@ -513,22 +513,44 @@ if bridge_data is not None:
             pf_rr_top_ds = c2.number_input("Top of Riprap at Downstream Face (ft)", value=float(round(g0, 2)), step=0.25, key="pf_rtd")
             pf_rr_depth = c1.number_input("Riprap Depth / Thickness (ft)", min_value=0.25, max_value=50.0, value=2.0, step=0.25, key="pf_rd")
             pf_rr_label = c2.text_input("Riprap Description", value="Riprap", help="e.g. Class III Riprap", key="pf_rl")
-            pf_us_len = c1.number_input("Upstream Length Beyond Face, L1 (ft)", min_value=0.0, max_value=1000.0, value=8.0, step=0.5,
-                                        help="0 = riprap stops at the upstream face.", key="pf_ul")
-            pf_ds_len = c2.number_input("Downstream Length Beyond Face (ft)", min_value=0.0, max_value=1000.0, value=8.0, step=0.5,
-                                        help="0 = riprap stops at the downstream face.", key="pf_dl")
             pf_us_slope = c1.text_input("Upstream Slope (H:V)", value="2:1",
-                                        help="The riprap top slopes down at this H:V to a key-in toe; the bottom runs from the "
-                                             "face to the same toe. Enter 0 for a flat extension of the same thickness.", key="pf_us")
+                                        help="The riprap top slopes down at this H:V from the upstream face to the key-in. "
+                                             "Enter 0 for a flat extension of the same thickness.", key="pf_us")
             pf_ds_slope = c2.text_input("Downstream Slope (H:V)", value="2:1", key="pf_ds")
+            pf_us_key = c1.number_input("Upstream Key-In Bottom Elevation (ft)", value=float(round(g0 - 4.0, 2)), step=0.25,
+                                        help="Elevation of the flat bottom of the upstream key-in. The sloped length (L1) is "
+                                             "calculated from the drop from the top of riprap at the face and the slope.",
+                                        key="pf_uk")
+            pf_ds_key = c2.number_input("Downstream Key-In Bottom Elevation (ft)", value=float(round(g0 - 4.0, 2)), step=0.25,
+                                        help="Elevation of the flat bottom of the downstream key-in. The sloped length is "
+                                             "calculated from the drop from the top of riprap at the face and the slope.",
+                                        key="pf_dk")
+            pf_us_len = c1.number_input("Upstream Flat Length Beyond Face (ft)", min_value=0.0, max_value=1000.0, value=8.0, step=0.5,
+                                        help="Used only when the upstream slope is 0 (flat). 0 = riprap stops at the face.",
+                                        key="pf_ul")
+            pf_ds_len = c2.number_input("Downstream Flat Length Beyond Face (ft)", min_value=0.0, max_value=1000.0, value=8.0, step=0.5,
+                                        help="Used only when the downstream slope is 0 (flat). 0 = riprap stops at the face.",
+                                        key="pf_dl")
+            pf_us_none = c1.checkbox("No upstream riprap beyond face", value=False, key="pf_un")
+            pf_ds_none = c2.checkbox("No downstream riprap beyond face", value=False, key="pf_dn")
             pf_texture = c1.checkbox("Fill with riprap texture", value=True, key="pf_tex")
             pf_rock_scale = c2.number_input("Riprap rock size scale", min_value=0.1, max_value=5.0, value=1.0, step=0.1, key="pf_rs")
-            for nm, sl in (("Upstream", pf_us_slope), ("Downstream", pf_ds_slope)):
+            for nm, sl, top_f, kel in (("Upstream", pf_us_slope, pf_rr_top_us, pf_us_key),
+                                       ("Downstream", pf_ds_slope, pf_rr_top_ds, pf_ds_key)):
                 try:
-                    parse_slope(sl)
+                    h_, v_ = parse_slope(sl)
                 except ValueError as err:
                     st.error(f"{nm} slope: {err}")
                     pf_rr_on = False
+                    continue
+                if h_ != 0 and not ((nm == "Upstream" and pf_us_none) or (nm == "Downstream" and pf_ds_none)):
+                    if kel >= top_f:
+                        st.error(f"{nm} key-in bottom elevation ({kel:.2f}) must be below the top of riprap "
+                                 f"at the {nm.lower()} face ({top_f:.2f}).")
+                        pf_rr_on = False
+                    else:
+                        st.caption(f"{nm} sloped length = ({top_f:.2f} - {kel:.2f}) x {h_:g}/{v_:g} = "
+                                   f"{(top_f - kel) * h_ / v_:.2f} ft")
 
         with st.expander("Profile Footings"):
             try:
@@ -619,8 +641,11 @@ if bridge_data is not None:
                 prof_fig = create_profile_figure(
                     prof_len,
                     riprap=dict(top_us=pf_rr_top_us, top_ds=pf_rr_top_ds, depth=pf_rr_depth,
-                                us_length=pf_us_len, us_slope=pf_us_slope,
-                                ds_length=pf_ds_len, ds_slope=pf_ds_slope, label=pf_rr_label) if pf_rr_on else None,
+                                us_slope=pf_us_slope, us_key_el=None if pf_us_none else pf_us_key,
+                                us_length=0.0 if pf_us_none else pf_us_len,
+                                ds_slope=pf_ds_slope, ds_key_el=None if pf_ds_none else pf_ds_key,
+                                ds_length=0.0 if pf_ds_none else pf_ds_len,
+                                label=pf_rr_label) if pf_rr_on else None,
                     deck=dict(top=pf_deck_top, bottom=pf_deck_bot, us_ext=pf_deck_us, ds_ext=pf_deck_ds) if pf_deck_on else None,
                     footing=dict(bottom=pf_ft_fe, top=pf_ft_ce, label=pf_ft_label) if pf_ft_on else None,
                     end_footings=pf_end,

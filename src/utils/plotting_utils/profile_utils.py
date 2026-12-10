@@ -54,7 +54,8 @@ def _slope_text(h, v):
 
 def riprap_profile_geometry(length, top_us, top_ds, depth,
                             us_length=0.0, us_slope="2:1",
-                            ds_length=0.0, ds_slope="2:1"):
+                            ds_length=0.0, ds_slope="2:1",
+                            us_key_el=None, ds_key_el=None):
     """
     Riprap blanket in profile.
 
@@ -79,11 +80,20 @@ def riprap_profile_geometry(length, top_us, top_ds, depth,
     toes = {}
     segs = []
 
-    def side(key, face_x, face_top, seg_len, slope, direction):
+    def side(key, face_x, face_top, seg_len, slope, direction, key_el=None):
+        h, v = parse_slope(slope)
+        if h != 0 and key_el is not None:
+            # Sloped feature defined by slope + key-in bottom elevation: the
+            # horizontal length follows from the drop to the key-in.
+            drop_k = face_top - float(key_el)
+            if drop_k <= 0:
+                raise ValueError(
+                    f"{'Upstream' if key == 'us' else 'Downstream'} key-in bottom elevation "
+                    f"({float(key_el):.2f}) must be below the top of riprap at the face ({face_top:.2f}).")
+            seg_len = drop_k * h / v
         seg_len = float(seg_len or 0.0)
         if seg_len <= 0:
             return None, None
-        h, v = parse_slope(slope)
         x_end = face_x + direction * seg_len
         if h == 0:
             t_end, b_end = (x_end, face_top), (x_end, face_top - d)
@@ -111,7 +121,7 @@ def riprap_profile_geometry(length, top_us, top_ds, depth,
     def as_list(b):
         return b if isinstance(b, list) else [b]
 
-    us_t, us_b = side("us", 0.0, tA, us_length, us_slope, -1)
+    us_t, us_b = side("us", 0.0, tA, us_length, us_slope, -1, us_key_el)
     if us_t is not None:
         top.insert(0, us_t)
         if us_b is not None:
@@ -119,7 +129,7 @@ def riprap_profile_geometry(length, top_us, top_ds, depth,
     mid_slope = (tA - tB) / L if L > 0 else 0.0
     segs.append(dict(key="mid", x0=0.0, x1=L, length=L,
                      slope_text=f"{mid_slope:.3f} FT/FT"))
-    ds_t, ds_b = side("ds", L, tB, ds_length, ds_slope, +1)
+    ds_t, ds_b = side("ds", L, tB, ds_length, ds_slope, +1, ds_key_el)
     if ds_t is not None:
         top.append(ds_t)
         if ds_b is not None:
@@ -258,8 +268,12 @@ def _create_profile_impl(length,
     length        structure length along the flow (ft): upstream face at
                   station 0 (Match Line A), downstream face at `length`
                   (Match Line B)
-    riprap        dict(top_us, top_ds, depth, us_length, us_slope,
-                       ds_length, ds_slope, label) or None
+    riprap        dict(top_us, top_ds, depth, us_slope, us_key_el,
+                       ds_slope, ds_key_el, us_length, ds_length, label)
+                  or None. A sloped end is set by its slope and key-in
+                  bottom elevation (length = drop x H/V); us_length /
+                  ds_length are used for flat (0 slope) ends, or for a
+                  sloped end when no key-in elevation is given.
     deck          dict(top, bottom, us_ext=0, ds_ext=0) or None; drawn from
                   -us_ext to length + ds_ext
     footing       existing spread footing seen beyond:
@@ -324,7 +338,8 @@ def _create_profile_impl(length,
     if riprap:
         rg = riprap_profile_geometry(L, riprap["top_us"], riprap["top_ds"], riprap["depth"],
                                      riprap.get("us_length", 0), riprap.get("us_slope", "2:1"),
-                                     riprap.get("ds_length", 0), riprap.get("ds_slope", "2:1"))
+                                     riprap.get("ds_length", 0), riprap.get("ds_slope", "2:1"),
+                                     riprap.get("us_key_el"), riprap.get("ds_key_el"))
         poly = rg["polygon"]
         ax.add_patch(Polygon(poly, closed=True, facecolor="white", edgecolor="none",
                              linewidth=0, zorder=PROFILE_ZORDER["riprap_under"]))
