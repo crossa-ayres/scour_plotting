@@ -30,10 +30,10 @@ from .data_processing_utils import (
     LW_STRUCTURE, LW_GROUND, LW_SCOUR, LW_SCOUR_TOTAL, LW_WATER,
     H_SCALES, V_SCALES, CALLOUT_STYLE, CalloutPlacer, parse_slope,
     fill_polygon_with_image, _pick_scale, _fmt_scale, _station_label,
-    _water_symbol,
+    _water_symbol, FILTER_FILL,
 )
 
-PROFILE_ZORDER = dict(footing_beyond=0.90, end_footing=1.00, deck=1.10,
+PROFILE_ZORDER = dict(footing_beyond=0.90, filter=0.95, end_footing=1.00, deck=1.10,
                       riprap_under=1.15, riprap=1.20, riprap_edge=1.25,
                       ground=2.30, scour=2.40, water=2.45, match=2.60,
                       brace=3.00)
@@ -55,7 +55,8 @@ def _slope_text(h, v):
 def riprap_profile_geometry(length, top_us, top_ds, depth,
                             us_length=0.0, us_slope="2:1",
                             ds_length=0.0, ds_slope="2:1",
-                            us_key_el=None, ds_key_el=None):
+                            us_key_el=None, ds_key_el=None,
+                            filter_thickness=0.0):
     """
     Riprap blanket in profile.
 
@@ -78,6 +79,7 @@ def riprap_profile_geometry(length, top_us, top_ds, depth,
     top = [(0.0, tA), (L, tB)]
     bot = [(0.0, tA - d), (L, tB - d)]
     toes = {}
+    keyed = {}
     segs = []
 
     def side(key, face_x, face_top, seg_len, slope, direction, key_el=None):
@@ -112,6 +114,7 @@ def riprap_profile_geometry(length, top_us, top_ds, depth,
         if drop > d:
             x_k = face_x + direction * (seg_len - d * h / v)
             toes[key] = ((x_k + x_end) / 2.0, t_end)
+            keyed[key] = (x_end, t_end)
             return (x_end, t_end), [(x_k, t_end)]
         # Slope drops less than the riprap depth: keep a level bottom from
         # the face with a short vertical end face.
@@ -137,8 +140,32 @@ def riprap_profile_geometry(length, top_us, top_ds, depth,
     poly = top + bot[::-1]
     order = {"us": 0, "mid": 1, "ds": 2}
     segs.sort(key=lambda s: order[s["key"]])
+
+    # Filter layer: same logic as the cross-section abutments - a layer of
+    # constant thickness directly under the riprap, following the bottom of
+    # riprap. Its top is the riprap bottom (out to the key-in toes, so the
+    # filter also lines the flat bottom of each key-in) and its bottom is the
+    # same line lowered by the filter thickness. Thickness is vertical, as
+    # for the riprap in profile, so the bends stay at the same stations.
+    ft = float(filter_thickness or 0.0)
+    filt = None
+    filt_bottom = {}
+    if ft > 0:
+        upper = list(bot)
+        if "us" in keyed:
+            upper.insert(0, keyed["us"])
+        if "ds" in keyed:
+            upper.append(keyed["ds"])
+        lower = [(x, y - ft) for x, y in upper]
+        filt = upper + lower[::-1]
+        filt_bottom = dict(us_face=tA - d - ft, ds_face=tB - d - ft)
+        for k in ("us", "ds"):
+            if k in keyed:
+                # bottom of filter under the flat key-in, at the key-in centre
+                filt_bottom[k] = (toes[k][0], keyed[k][1] - ft)
     return dict(polygon=poly, top=top, bottom=bot, toes=toes, segments=segs,
-                top_us=tA, top_ds=tB, depth=d, length=L)
+                top_us=tA, top_ds=tB, depth=d, length=L,
+                filter=filt, filter_thickness=ft, filter_bottom=filt_bottom)
 
 
 def _line_max(points, x0, x1):
@@ -257,6 +284,7 @@ def _create_profile_impl(length,
                          wse=None,
                          title="LONGITUDINAL PROFILE",
                          match_labels=("MATCH LINE A", "MATCH LINE B"),
+                         match_stations=None,
                          show_braces=True,
                          show_callouts=True,
                          include_riprap_texture=True,
@@ -274,6 +302,9 @@ def _create_profile_impl(length,
                   bottom elevation (length = drop x H/V); us_length /
                   ds_length are used for flat (0 slope) ends, or for a
                   sloped end when no key-in elevation is given.
+                  Optional filter_thickness (ft, 0 = none) and
+                  filter_label add a cross-hatched filter layer under
+                  the riprap, as on the cross-section abutments.
     deck          dict(top, bottom, us_ext=0, ds_ext=0) or None; drawn from
                   -us_ext to length + ds_ext
     footing       existing spread footing seen beyond:
@@ -283,10 +314,23 @@ def _create_profile_impl(length,
     ground        [(station, elev), ...] existing ground along the profile
     scour         dict(contraction=, total=, ltd=) elevations (None = skip)
     wse           water surface elevation or None
+    match_labels  (upstream, downstream) match-line labels; a blank label
+                  (or None for the whole pair) hides that match line
+    match_stations (upstream, downstream) match-line stations (ft); None
+                  (or a None entry) puts it at that structure face
     """
     L = float(length)
+    ml_sta = [0.0, L]
+    for i in (0, 1):
+        try:
+            if match_stations is not None and match_stations[i] is not None:
+                ml_sta[i] = float(match_stations[i])
+        except (TypeError, ValueError, IndexError):
+            pass
     fig, ax = plt.subplots()
     xs_all, ys_all = [0.0, L], []
+    if match_labels:
+        xs_all += [ml_sta[i] for i in (0, 1) if i < len(match_labels) and match_labels[i]]
     legend_handles = []
 
     # ---- existing spread footing seen beyond --------------------------------
@@ -306,7 +350,7 @@ def _create_profile_impl(length,
             if show_callouts:
                 lbl = footing.get("label") or "Existing Spread Footing"
                 callouts.append(_callout_ann(ax, (fx0 + 0.15 * (fx1 - fx0), ft),
-                                             f"{lbl}\nFE = {_fmt_el(fb)}, CE = {_fmt_el(ft)}"))
+                                             f"{lbl}\nBottom = {_fmt_el(fb)}, Top = {_fmt_el(ft)}"))
 
     # ---- new spread footings beyond each face -------------------------------
     end_polys = []
@@ -329,7 +373,7 @@ def _create_profile_impl(length,
         xs_all += [x_out]; ys_all += [eb, et]
         if show_callouts:
             lbl = ef.get("label") or "New Spread Footing"
-            text = f"{lbl}\nFE = {_fmt_el(eb)}, CE = {_fmt_el(et)}"
+            text = f"{lbl}\nBottom = {_fmt_el(eb)}, Top = {_fmt_el(et)}"
             target = (face + d * 0.6 * el, eb)
             callouts.append(_callout_ann(ax, target, text))
 
@@ -339,7 +383,16 @@ def _create_profile_impl(length,
         rg = riprap_profile_geometry(L, riprap["top_us"], riprap["top_ds"], riprap["depth"],
                                      riprap.get("us_length", 0), riprap.get("us_slope", "2:1"),
                                      riprap.get("ds_length", 0), riprap.get("ds_slope", "2:1"),
-                                     riprap.get("us_key_el"), riprap.get("ds_key_el"))
+                                     riprap.get("us_key_el"), riprap.get("ds_key_el"),
+                                     riprap.get("filter_thickness", 0.0))
+        if rg["filter"]:
+            # cross-hatched like the cross-section filter, drawn over the
+            # footing seen beyond and under the riprap and new end footings
+            ax.add_patch(Polygon(rg["filter"], closed=True, zorder=PROFILE_ZORDER["filter"],
+                                 **FILTER_FILL))
+            ax.add_patch(Polygon(rg["filter"], closed=True, facecolor="none", edgecolor="black",
+                                 linewidth=0.6, zorder=PROFILE_ZORDER["filter"] + 0.01))
+            xs_all += [p[0] for p in rg["filter"]]; ys_all += [p[1] for p in rg["filter"]]
         poly = rg["polygon"]
         ax.add_patch(Polygon(poly, closed=True, facecolor="white", edgecolor="none",
                              linewidth=0, zorder=PROFILE_ZORDER["riprap_under"]))
@@ -449,7 +502,7 @@ def _create_profile_impl(length,
     if match_labels:
         y_ml_top = y_top_struct + 18 * pt_y
         tick = 30 * pt_x
-        for x, lbl in ((0.0, match_labels[0]), (L, match_labels[1])):
+        for x, lbl in ((ml_sta[0], match_labels[0]), (ml_sta[1], match_labels[1])):
             if not lbl:
                 continue
             ln, = ax.plot([x, x, x + tick], [ax.get_ylim()[0], y_ml_top, y_ml_top],
@@ -520,6 +573,25 @@ def _create_profile_impl(length,
                 continue
             tx, ty = toes[key]
             callouts.append(_callout_ann(ax, (tx, ty), f"Riprap Key-In Toe El. {_fmt_el(ty)}"))
+        if rg["filter"]:
+            ft = rg["filter_thickness"]
+            fb = rg["filter_bottom"]
+            flbl = riprap.get("filter_label") or "Filter"
+            xf = 0.45 * L
+            yf = tA + (tB - tA) * 0.45 - d - 0.5 * ft
+            callouts.append(_callout_ann(ax, (xf, yf), f"{flbl} ({ft:g} ft thick)"))
+            if abs(fb["us_face"] - fb["ds_face"]) < 0.005:
+                callouts.append(_callout_ann(ax, (0.65 * L, fb["us_face"]),
+                                             f"Bottom of Filter El. {_fmt_el(fb['us_face'])}"))
+            else:
+                callouts.append(_callout_ann(ax, (0.65 * L, tA + (tB - tA) * 0.65 - d - ft),
+                                             f"Bottom of Filter El. {_fmt_el(fb['us_face'])} to "
+                                             f"{_fmt_el(fb['ds_face'])}"))
+            for key in ("us", "ds"):
+                if key in fb:
+                    bx, by = fb[key]
+                    callouts.append(_callout_ann(ax, (bx, by),
+                                                 f"Bottom of Filter at Key-In El. {_fmt_el(by)}"))
     if show_callouts:
         lab_x = (L + sx1) / 2.0 if sx1 > L else 0.75 * L
         if cs is not None and np.isfinite(cs):

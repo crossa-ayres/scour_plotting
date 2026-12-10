@@ -533,6 +533,13 @@ if bridge_data is not None:
                                         key="pf_dl")
             pf_us_none = c1.checkbox("No upstream riprap beyond face", value=False, key="pf_un")
             pf_ds_none = c2.checkbox("No downstream riprap beyond face", value=False, key="pf_dn")
+            pf_filter_t = c1.number_input("Filter Thickness (ft)", min_value=0.0, max_value=10.0, value=0.5, step=0.25,
+                                          help="Filter layer under the riprap, following the bottom of riprap and the "
+                                               "key-ins (same as the cross-section abutments). Use 0 to hide it.",
+                                          key="pf_ft")
+            pf_filter_lbl = c2.text_input("Filter Description", value="Filter",
+                                          help="Text used in the filter call-out, e.g. Geotextile Filter or Granular Filter",
+                                          key="pf_fl")
             pf_texture = c1.checkbox("Fill with riprap texture", value=True, key="pf_tex")
             pf_rock_scale = c2.number_input("Riprap rock size scale", min_value=0.1, max_value=5.0, value=1.0, step=0.1, key="pf_rs")
             for nm, sl, top_f, kel in (("Upstream", pf_us_slope, pf_rr_top_us, pf_us_key),
@@ -564,9 +571,9 @@ if bridge_data is not None:
                                    help="The abutment footing beyond the profile, drawn lighter, between the structure faces.", key="pf_ft_on")
             c1, c2 = st.columns(2)
             pf_ft_label = c1.text_input("Existing Footing Label", value="Existing Spread Footing", key="pf_ftl")
-            pf_ft_fe = c1.number_input("Existing Footing Bottom, FE (ft)", value=float(round(fe0, 2)), step=0.25,
+            pf_ft_fe = c1.number_input("Existing Footing Bottom Elevation (ft)", value=float(round(fe0, 2)), step=0.25,
                                        help="Defaults to the abutment bottom of footing.", key="pf_ftfe")
-            pf_ft_ce = c2.number_input("Existing Footing Top, CE (ft)", value=float(round(ce0, 2)), step=0.25,
+            pf_ft_ce = c2.number_input("Existing Footing Top Elevation (ft)", value=float(round(ce0, 2)), step=0.25,
                                        help="Defaults to the abutment top of footing.", key="pf_ftce")
             pf_end = {}
             for key, nm in (("us", "Upstream"), ("ds", "Downstream")):
@@ -578,8 +585,8 @@ if bridge_data is not None:
                 ce_def = float(round((pf_rr_top_us if key == "us" else pf_rr_top_ds) - pf_rr_depth, 2))
                 e_len = c1.number_input(f"{nm} Footing Length Beyond Face (ft)", min_value=0.0, max_value=1000.0, value=10.0, step=0.5, key=f"pf_ef_l_{key}")
                 e_lbl = c2.text_input(f"{nm} Footing Label", value="New Spread Footing", key=f"pf_ef_t_{key}")
-                e_fe = c1.number_input(f"{nm} Footing Bottom, FE (ft)", value=float(round(ce_def - 3.0, 2)), step=0.25, key=f"pf_ef_fe_{key}")
-                e_ce = c2.number_input(f"{nm} Footing Top, CE (ft)", value=ce_def, step=0.25, key=f"pf_ef_ce_{key}")
+                e_fe = c1.number_input(f"{nm} Footing Bottom Elevation (ft)", value=float(round(ce_def - 3.0, 2)), step=0.25, key=f"pf_ef_fe_{key}")
+                e_ce = c2.number_input(f"{nm} Footing Top Elevation (ft)", value=ce_def, step=0.25, key=f"pf_ef_ce_{key}")
                 pf_end[key] = dict(length=e_len, bottom=e_fe, top=e_ce, label=e_lbl)
 
         with st.expander("Profile Ground Line"):
@@ -616,8 +623,22 @@ if bridge_data is not None:
             c1, c2 = st.columns(2)
             pf_title = c1.text_input("Profile Title", value="Longitudinal Profile Along Centerline", key="pf_title")
             pf_title_event = c2.checkbox("Add event name to title", value=True, key="pf_title_ev")
-            pf_ml_a = c1.text_input("Upstream Match Line Label", value="Match Line A", help="Leave blank to hide.", key="pf_mla")
-            pf_ml_b = c2.text_input("Downstream Match Line Label", value="Match Line B", help="Leave blank to hide.", key="pf_mlb")
+            pf_ml_a_on = c1.checkbox("Show upstream match line", value=True, key="pf_mla_on")
+            pf_ml_b_on = c2.checkbox("Show downstream match line", value=True, key="pf_mlb_on")
+            pf_ml_a = c1.text_input("Upstream Match Line Label", value="Match Line A", help="Leave blank to hide.",
+                                    key="pf_mla", disabled=not pf_ml_a_on)
+            pf_ml_b = c2.text_input("Downstream Match Line Label", value="Match Line B", help="Leave blank to hide.",
+                                    key="pf_mlb", disabled=not pf_ml_b_on)
+            pf_ml_a_off = c1.number_input("Upstream Match Line Offset from Upstream Face (ft)", min_value=-2000.0,
+                                          max_value=2000.0, value=0.0, step=0.5, key="pf_mla_off", disabled=not pf_ml_a_on,
+                                          help="0 = at the upstream face (station 0+00). Negative moves it upstream, "
+                                               "positive moves it downstream.")
+            pf_ml_b_off = c2.number_input("Downstream Match Line Offset from Downstream Face (ft)", min_value=-2000.0,
+                                          max_value=2000.0, value=0.0, step=0.5, key="pf_mlb_off", disabled=not pf_ml_b_on,
+                                          help="0 = at the downstream face (end of the structure length). Negative moves "
+                                               "it upstream, positive moves it downstream.")
+            st.caption(f"Match line stations: upstream {0.0 + pf_ml_a_off:.2f} ft, "
+                       f"downstream {prof_len + pf_ml_b_off:.2f} ft (0+00 at the upstream face).")
             pf_braces = c1.checkbox("Show length / slope braces (L1, L2, L3)", value=True, key="pf_br")
             pf_callouts = c2.checkbox("Show elevation call-outs", value=True, key="pf_co")
             pf_flow = c1.checkbox("Show flow arrow", value=True, key="pf_flow")
@@ -645,6 +666,7 @@ if bridge_data is not None:
                                 us_length=0.0 if pf_us_none else pf_us_len,
                                 ds_slope=pf_ds_slope, ds_key_el=None if pf_ds_none else pf_ds_key,
                                 ds_length=0.0 if pf_ds_none else pf_ds_len,
+                                filter_thickness=pf_filter_t, filter_label=pf_filter_lbl,
                                 label=pf_rr_label) if pf_rr_on else None,
                     deck=dict(top=pf_deck_top, bottom=pf_deck_bot, us_ext=pf_deck_us, ds_ext=pf_deck_ds) if pf_deck_on else None,
                     footing=dict(bottom=pf_ft_fe, top=pf_ft_ce, label=pf_ft_label) if pf_ft_on else None,
@@ -655,7 +677,8 @@ if bridge_data is not None:
                                ltd=_cell(row, "LTD Elev")),
                     wse=_cell(row, "WSE") if pf_show_wse else None,
                     title=f"{pf_title} - {ev}" if pf_title_event else pf_title,
-                    match_labels=(pf_ml_a, pf_ml_b),
+                    match_labels=(pf_ml_a if pf_ml_a_on else "", pf_ml_b if pf_ml_b_on else ""),
+                    match_stations=(0.0 + pf_ml_a_off, prof_len + pf_ml_b_off),
                     show_braces=pf_braces,
                     show_callouts=pf_callouts,
                     include_riprap_texture=pf_texture,
