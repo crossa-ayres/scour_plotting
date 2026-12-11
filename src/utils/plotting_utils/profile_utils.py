@@ -186,23 +186,56 @@ def _chain_eval(chain, xs):
     return out
 
 
-def _side_slope_family(L, wall, cl, n=15):
+def _end_lengths(g):
+    """Horizontal length of the upstream / downstream end segments of a
+    riprap_profile_geometry result (0 where there is none)."""
+    out = {"us": 0.0, "ds": 0.0}
+    for s in g["segments"]:
+        if s["key"] in out:
+            out[s["key"]] = float(s["length"])
+    return out
+
+
+def _side_slope_family(L, wall, cl, n=15, wall_geom=None, cl_geom=None):
     """
     Riprap profiles at stations across the side slope, between the wall
-    profile and the centerline profile (top elevations, end slopes, key-in
-    elevations and lengths interpolated linearly). Their envelope is the
-    outline of the 3D riprap seen in projection, so the key-ins and end
-    slopes transition smoothly from the wall to the centerline.
+    profile and the centerline profile (top elevations, depths, key-in
+    elevations and end-segment lengths interpolated linearly). Their
+    envelope is the outline of the 3D riprap seen in projection, so the
+    key-ins and end slopes transition smoothly from the wall to the
+    centerline.
+
+    The end of the riprap in plan is a straight toe line from the wall toe
+    to the centerline toe, so the end-segment LENGTH is interpolated and the
+    end slope of each intermediate profile follows from its length and drop.
+    (Interpolating the H:V ratio instead makes the intermediate profiles
+    reach past both the wall and the centerline toes.)
     """
     def lerp(a, b, t):
         if a is None or b is None:
             return a if b is None else b
         return float(a) + (float(b) - float(a)) * t
 
+    if wall_geom is None:
+        wall_geom = riprap_profile_geometry(
+            L, wall["top_us"], wall["top_ds"], wall["depth"],
+            wall.get("us_length", 0), wall.get("us_slope", "2:1"),
+            wall.get("ds_length", 0), wall.get("ds_slope", "2:1"),
+            wall.get("us_key_el"), wall.get("ds_key_el"), 0.0)
+    if cl_geom is None:
+        cl_geom = riprap_profile_geometry(
+            L, cl["top_us"], cl["top_ds"], cl["depth"],
+            cl.get("us_length", 0), cl.get("us_slope", "2:1"),
+            cl.get("ds_length", 0), cl.get("ds_slope", "2:1"),
+            cl.get("us_key_el"), cl.get("ds_key_el"), 0.0)
+    len_w, len_c = _end_lengths(wall_geom), _end_lengths(cl_geom)
+
     out = []
     for t in np.linspace(0.0, 1.0, n + 2)[1:-1]:
         kw = {}
         ok = True
+        top_t = {"us": lerp(wall["top_us"], cl["top_us"], t),
+                 "ds": lerp(wall["top_ds"], cl["top_ds"], t)}
         for side in ("us", "ds"):
             try:
                 hw, vw = parse_slope(wall.get(f"{side}_slope", "2:1"))
@@ -213,15 +246,28 @@ def _side_slope_family(L, wall, cl, n=15):
             if (hw == 0) != (hc == 0):
                 ok = False          # one flat, one sloped: no meaningful blend
                 break
-            m = lerp(hw / vw, hc / vc, t)
-            kw[f"{side}_slope"] = "0" if hw == 0 else f"{m:.6g}:1"
-            kw[f"{side}_key_el"] = lerp(wall.get(f"{side}_key_el"), cl.get(f"{side}_key_el"), t)
-            kw[f"{side}_length"] = lerp(wall.get(f"{side}_length", 0) or 0, cl.get(f"{side}_length", 0) or 0, t)
+            seg = lerp(len_w[side], len_c[side], t)
+            kw[f"{side}_length"] = seg
+            kw[f"{side}_key_el"] = None     # length given directly
+            if hw == 0:
+                kw[f"{side}_slope"] = "0"
+                continue
+            key_t = lerp(wall.get(f"{side}_key_el"), cl.get(f"{side}_key_el"), t)
+            if key_t is None or seg <= 0:
+                # no key-in elevation given: blend the slope, keep the length
+                m = lerp(hw / vw, hc / vc, t)
+            else:
+                drop = top_t[side] - float(key_t)
+                if drop <= 0:
+                    ok = False
+                    break
+                m = seg / drop
+            kw[f"{side}_slope"] = f"{m:.9g}:1"
         if not ok:
             return []
         try:
             out.append(riprap_profile_geometry(
-                L, lerp(wall["top_us"], cl["top_us"], t), lerp(wall["top_ds"], cl["top_ds"], t),
+                L, top_t["us"], top_t["ds"],
                 lerp(wall["depth"], cl["depth"], t),
                 kw["us_length"], kw["us_slope"], kw["ds_length"], kw["ds_slope"],
                 kw["us_key_el"], kw["ds_key_el"], 0.0))
@@ -332,6 +378,48 @@ def _callout_ann(ax, xy, text):
     style["fontsize"] = dpu._fs(CALLOUT_STYLE["fontsize"])
     style["textcoords"] = "figure pixels"
     return ax.annotate(text.upper(), xy, xytext=(0, 0), ha="left", **style)
+
+
+def _wall_view_segments(rg, cg, env_poly):
+    """
+    L1 / L2 / L3 segments for the projected view along the walls. The end
+    segments run from the structure face to the farthest toe of the riprap
+    as drawn (the wall riprap or the centerline riprap seen through the side
+    slope, whichever reaches farther), so each brace matches the outline.
+    When that differs from the riprap at the wall, the wall length and the
+    wall / centerline end slopes are given as well.
+    """
+    L = rg["length"]
+    xs = [p[0] for p in env_poly]
+    reach = {"us": max(0.0, -min(xs)), "ds": max(0.0, max(xs) - L)}
+    w = {s["key"]: s for s in rg["segments"]}
+    c = {s["key"]: s for s in cg["segments"]}
+    out = []
+    for key in ("us", "mid", "ds"):
+        if key == "mid":
+            out.append(dict(w["mid"]))
+            continue
+        ws, cs = w.get(key), c.get(key)
+        if ws is None and cs is None:
+            continue
+        ext = max(reach[key], ws["length"] if ws else 0.0, cs["length"] if cs else 0.0)
+        if ext <= 1e-6:
+            continue
+        x0, x1 = (-ext, 0.0) if key == "us" else (L, L + ext)
+        s = dict(key=key, x0=x0, x1=x1, length=ext)
+        wl = ws["length"] if ws else 0.0
+        if abs(wl - ext) > 0.005:
+            s["length_note"] = f"{wl:.2f} FT AT WALL"
+        wt = ws["slope_text"] if ws else None
+        ct = cs["slope_text"] if cs else None
+        if wt and ct and wt != ct:
+            s["slope_text"] = f"{wt} AT WALL, {ct} AT CL"
+        elif wt or ct:
+            s["slope_text"] = wt or ct
+        else:
+            s["slope_text"] = ""
+        out.append(s)
+    return out
 
 
 def _wall_view_callouts(ax, L, rg, cg, riprap, cr, side_slope, note):
@@ -564,7 +652,8 @@ def _create_profile_impl(length,
                     raise ValueError(f"Top of riprap at the wall ({w_top:.2f}) is below the centerline "
                                      f"riprap ({c_top:.2f}) at the {face} face.")
             env_top, env_bot, env_poly = riprap_envelope(
-                [rg, cg] + _side_slope_family(L, riprap, cr))
+                [rg, cg] + _side_slope_family(L, riprap, cr, wall_geom=rg, cl_geom=cg))
+            rg["segments"] = _wall_view_segments(rg, cg, env_poly)
             rg["wall_top"] = rg["top"]
             rg["top"] = env_top
             rg["polygon"] = env_poly
@@ -731,7 +820,10 @@ def _create_profile_impl(length,
             base = (max(env) if env else rg["top_us"]) + 5 * pt_y
             h = 9 * pt_y
             _brace(ax, sa, sb, base, h, 6 * pt_x)
-            ax.annotate(f"{names[s['key']]}\nLENGTH = {s['length']:.2f} FT\nSLOPE = {s['slope_text']}",
+            len_txt = f"LENGTH = {s['length']:.2f} FT"
+            if s.get("length_note"):
+                len_txt += f" ({s['length_note']})"
+            ax.annotate(f"{names[s['key']]}\n{len_txt}\nSLOPE = {s['slope_text']}",
                         ((sa + sb) / 2.0, base + h), xytext=(0, 2), textcoords="offset points",
                         ha="center", va="bottom", fontsize=dpu._fs(6.5),
                         linespacing=1.15, zorder=PROFILE_ZORDER["brace"],
